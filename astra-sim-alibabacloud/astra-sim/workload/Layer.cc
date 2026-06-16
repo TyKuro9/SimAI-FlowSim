@@ -88,6 +88,7 @@ Layer::Layer(
 }
 
 void Layer::call(EventType event, CallData* mdata) {
+  const bool verbose = FlowSimVerboseLoggingEnabled();
   if (event == EventType::Wight_Grad_Comm_Finished) {
     last_wg_finished = Sys::boostedTick();
     generator->register_event(
@@ -114,7 +115,7 @@ void Layer::call(EventType event, CallData* mdata) {
   IntData* intData = ((IntData*)mdata);
   if (event == EventType::Wight_Grad_Comm_Finished_After_Delay) {
     #ifndef PHY_MTP
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "***** info: weight gradient collective for layer: " << id
                 << " is finished************" << std::endl;
     }
@@ -160,7 +161,7 @@ void Layer::call(EventType event, CallData* mdata) {
     return;
   } else if (event == EventType::Input_Grad_Comm_Finished_After_Delay) {
     #ifndef PHY_MTP
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "***** info: input gradient collective for layer: " << id
                 << " is finished************" << std::endl;
     }
@@ -205,7 +206,7 @@ void Layer::call(EventType event, CallData* mdata) {
     return;
   } else if (event == EventType::Fwd_Comm_Finished_After_Delay) {
     #ifndef PHY_MTP
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "***** info: fwd pass comm collective for layer: " << id
                 << " is finished************" << std::endl;
     }
@@ -351,6 +352,12 @@ LayerData Layer::report(
     double& Expose_TP_comm,
     double& Expose_EP_comm) {
   LayerData layerData;
+  const bool verbose = FlowSimVerboseLoggingEnabled();
+  std::ostringstream quiet_stdout;
+  std::streambuf* saved_stdout = nullptr;
+  if (!verbose) {
+    saved_stdout = std::cout.rdbuf(quiet_stdout.rdbuf());
+  }
   take_stream_stats_average();
   int TP_size = workload->model_parallel_npu_group;
   int PP_size = workload->pipeline_model_parallelism;
@@ -533,6 +540,9 @@ LayerData Layer::report(
       EndToEnd->write_res(data);
     }
   }
+  if (saved_stdout != nullptr) {
+    std::cout.rdbuf(saved_stdout);
+  }
   return layerData;
 }
 std::string getFileName(const std::string& path) {
@@ -559,6 +569,12 @@ LayerData Layer::report(
     double& Expose_EP_comm,
     bool seprate_log) {
   LayerData layerData;
+  const bool verbose = FlowSimVerboseLoggingEnabled();
+  std::ostringstream quiet_stdout;
+  std::streambuf* saved_stdout = nullptr;
+  if (!verbose) {
+    saved_stdout = std::cout.rdbuf(quiet_stdout.rdbuf());
+  }
   take_stream_stats_average();
   int TP_size = workload->model_parallel_npu_group;
   int PP_size = workload->pipeline_model_parallelism;
@@ -827,6 +843,9 @@ LayerData Layer::report(
     }
   } 
 
+  if (saved_stdout != nullptr) {
+    std::cout.rdbuf(saved_stdout);
+  }
   return layerData;
 }
 static std::pair<int, int> binarySearch(const std::vector<long>& arr, long target) {
@@ -983,6 +1002,7 @@ std::pair<float,float> Layer::compute_busbw(ComType comtype, int nranks, uint64_
 void Layer::issue_forward_pass_comm(
     SchedulingPolicy pref_scheduling,
     CollectiveBarrier barrier) {
+  const bool verbose = FlowSimVerboseLoggingEnabled();
   MockNcclLog* NcclLog = MockNcclLog::getInstance();
   #ifdef ANALYTI
     fwd_barrier = barrier;
@@ -1004,6 +1024,17 @@ void Layer::issue_forward_pass_comm(
   DataSet* fp = NULL;
   fwd_barrier = barrier;
   collective_counter++;
+  if (fwd_pass_comm_type != ComType::None && fwd_pass_comm_size == 0) {
+    collective_counter--;
+    if (generator->id == 0 && verbose) {
+      std::cout << "info: zero-size forward pass collective skipped for layer: "
+                << id << std::endl;
+    }
+    if (barrier == CollectiveBarrier::Blocking) {
+      workload->call(EventType::General, NULL);
+    }
+    return;
+  }
   if (fwd_pass_comm_type == ComType::All_Reduce) {
     #ifdef PHY_MTP
     fp = generator->generate_all_reduce(
@@ -1021,7 +1052,7 @@ void Layer::issue_forward_pass_comm(
         layer_num);
     #endif
     if (!fp->active) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && verbose) {
         std::cout
             << "info: all dims disabled, no forward pass collective for layer: "
             << id << std::endl;
@@ -1033,7 +1064,7 @@ void Layer::issue_forward_pass_comm(
       }
       return;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "info: all-reduce forward pass collective issued for layer: "
                 << id << ",";
       print_involved_dimensions(fwd_pass_comm_involved_dimensions);
@@ -1055,7 +1086,7 @@ void Layer::issue_forward_pass_comm(
         layer_num);
     #endif
     if (!fp->active) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && verbose) {
         std::cout
             << "info: all dims disabled, no forward pass collective for layer: "
             << id << std::endl;
@@ -1067,7 +1098,7 @@ void Layer::issue_forward_pass_comm(
       }
       return;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "info: all-to-all forward pass collective issued for layer: "
                 << id << ",";
       print_involved_dimensions(fwd_pass_comm_involved_dimensions);
@@ -1089,7 +1120,7 @@ void Layer::issue_forward_pass_comm(
         layer_num);
     #endif
     if (!fp->active) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && verbose) {
         std::cout
             << "info: all dims disabled, no forward pass collective for layer: "
             << id << std::endl;
@@ -1101,7 +1132,7 @@ void Layer::issue_forward_pass_comm(
       }
       return;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "info: all-gather forward pass collective issued for layer: "
                 << id << ",";
       print_involved_dimensions(fwd_pass_comm_involved_dimensions);
@@ -1123,7 +1154,7 @@ void Layer::issue_forward_pass_comm(
         layer_num);
     #endif
     if (!fp->active) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && verbose) {
         std::cout
             << "info: all dims disabled, no forward pass collective for layer: "
             << id << std::endl;
@@ -1135,7 +1166,7 @@ void Layer::issue_forward_pass_comm(
       }
       return;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout
           << "info: reduce-scatter forward pass collective issued for layer: "
           << id << ",";
@@ -1143,7 +1174,7 @@ void Layer::issue_forward_pass_comm(
     }
   } else if (fwd_pass_comm_type == ComType::None) {
     collective_counter--;
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "info: no forward pass collective for layer: " << id
                 << std::endl;
     }
@@ -1163,6 +1194,7 @@ void Layer::issue_forward_pass_comm(
 void Layer::issue_input_grad_comm(
     SchedulingPolicy pref_scheduling,
     CollectiveBarrier barrier) {
+  const bool verbose = FlowSimVerboseLoggingEnabled();
   MockNcclLog* NcclLog = MockNcclLog::getInstance();  
   #ifdef ANALYTI
   ig_barrier = barrier;
@@ -1185,6 +1217,17 @@ void Layer::issue_input_grad_comm(
   DataSet* ig = NULL;
   ig_barrier = barrier;
   collective_counter++;
+  if (input_grad_comm_type != ComType::None && input_grad_comm_size == 0) {
+    collective_counter--;
+    if (generator->id == 0 && verbose) {
+      std::cout << "info: zero-size input grad collective skipped for layer: "
+                << id << std::endl;
+    }
+    if (barrier == CollectiveBarrier::Blocking) {
+      workload->call(EventType::General, NULL);
+    }
+    return;
+  }
   if (input_grad_comm_type == ComType::All_Reduce) {
     #ifdef PHY_MTP
         ig = generator->generate_all_reduce(
@@ -1202,7 +1245,7 @@ void Layer::issue_input_grad_comm(
         layer_num);
     #endif
     if (!ig->active) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && verbose) {
         std::cout
             << "info: all dims disabled, no input grad collective for layer: "
             << id << std::endl;
@@ -1214,7 +1257,7 @@ void Layer::issue_input_grad_comm(
       }
       return;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "info: all-reduce input grad collective issued for layer: "
                 << id << ",";
       print_involved_dimensions(input_grad_comm_involved_dimensions);
@@ -1236,7 +1279,7 @@ void Layer::issue_input_grad_comm(
         layer_num);
     #endif
     if (!ig->active) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && verbose) {
         std::cout
             << "info: all dims disabled, no input grad collective for layer: "
             << id << std::endl;
@@ -1248,7 +1291,7 @@ void Layer::issue_input_grad_comm(
       }
       return;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "info: all-to-all input grad collective issued for layer: "
                 << id << ",";
       print_involved_dimensions(input_grad_comm_involved_dimensions);
@@ -1270,7 +1313,7 @@ void Layer::issue_input_grad_comm(
         layer_num);
     #endif
     if (!ig->active) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && verbose) {
         std::cout
             << "info: all dims disabled, no input grad collective for layer: "
             << id << std::endl;
@@ -1282,7 +1325,7 @@ void Layer::issue_input_grad_comm(
       }
       return;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "info: all-gather input grad collective issued for layer: "
                 << id << ",";
       print_involved_dimensions(input_grad_comm_involved_dimensions);
@@ -1304,7 +1347,7 @@ void Layer::issue_input_grad_comm(
         layer_num);
     #endif
     if (!ig->active) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && verbose) {
         std::cout
             << "info: all dims disabled, no input grad collective for layer: "
             << id << std::endl;
@@ -1316,7 +1359,7 @@ void Layer::issue_input_grad_comm(
       }
       return;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout
           << "info: reduce-scatter input grad collective issued for layer: "
           << id << ",";
@@ -1324,7 +1367,7 @@ void Layer::issue_input_grad_comm(
     }
   } else if (input_grad_comm_type == ComType::None) {
     collective_counter--;
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "info: no input grad collective for layer: " << id
                 << std::endl;
     }
@@ -1345,6 +1388,7 @@ void Layer::issue_input_grad_comm(
 void Layer::issue_weight_grad_comm(
     SchedulingPolicy pref_scheduling,
     CollectiveBarrier barrier) {
+  const bool verbose = FlowSimVerboseLoggingEnabled();
   MockNcclLog* NcclLog = MockNcclLog::getInstance();
   #ifdef ANALYTI
   wg_barrier = barrier;
@@ -1367,6 +1411,17 @@ void Layer::issue_weight_grad_comm(
   DataSet* wg = NULL;
   wg_barrier = barrier;
   collective_counter++;
+  if (weight_grad_comm_type != ComType::None && weight_grad_comm_size == 0) {
+    collective_counter--;
+    if (generator->id == 0 && verbose) {
+      std::cout << "info: zero-size weight grad collective skipped for layer: "
+                << id << std::endl;
+    }
+    if (barrier == CollectiveBarrier::Blocking) {
+      workload->call(EventType::General, NULL);
+    }
+    return;
+  }
   if (weight_grad_comm_type == ComType::All_Reduce) {
     #ifdef PHY_MTP
     wg = generator->generate_all_reduce(
@@ -1384,7 +1439,7 @@ void Layer::issue_weight_grad_comm(
         layer_num);
     #endif
     if (!wg->active) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && verbose) {
         std::cout
             << "info: all dims disabled, no weight grad collective for layer: "
             << id << std::endl;
@@ -1396,7 +1451,7 @@ void Layer::issue_weight_grad_comm(
       }
       return;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "info: all-reduce weight grad collective issued for layer: "
                 << id << " with size: " << weight_grad_comm_size << ",";
       print_involved_dimensions(weight_grad_comm_involved_dimensions);
@@ -1418,7 +1473,7 @@ void Layer::issue_weight_grad_comm(
         layer_num);
     #endif
     if (!wg->active) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && verbose) {
         std::cout
             << "info: all dims disabled, no weight grad collective for layer: "
             << id << std::endl;
@@ -1430,13 +1485,13 @@ void Layer::issue_weight_grad_comm(
       }
       return;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "info: all-to-all weight grad collective issued for layer: "
                 << id << " with size: " << weight_grad_comm_size << ",";
       print_involved_dimensions(weight_grad_comm_involved_dimensions);
     }
   } else if (weight_grad_comm_type == ComType::All_Gather) {
-    if(generator->id == 0) std::cout << "Layer issue wg all gather at tick: " << Sys::boostedTick() << std::endl;
+    if(generator->id == 0 && verbose) std::cout << "Layer issue wg all gather at tick: " << Sys::boostedTick() << std::endl;
     #ifdef PHY_MTP
     wg = generator->generate_all_gather(
         weight_grad_comm_size,
@@ -1453,7 +1508,7 @@ void Layer::issue_weight_grad_comm(
         layer_num);
     #endif
     if (!wg->active) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && verbose) {
         std::cout
             << "info: all dims disabled, no weight grad collective for layer: "
             << id << std::endl;
@@ -1465,7 +1520,7 @@ void Layer::issue_weight_grad_comm(
       }
       return;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "info: all-gather weight grad collective issued for layer: "
                 << id << ",";
       print_involved_dimensions(weight_grad_comm_involved_dimensions);
@@ -1487,7 +1542,7 @@ void Layer::issue_weight_grad_comm(
         layer_num);
     #endif
     if (!wg->active) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && verbose) {
         std::cout
             << "info: all dims disabled, no weight grad collective for layer: "
             << id << std::endl;
@@ -1499,7 +1554,7 @@ void Layer::issue_weight_grad_comm(
       }
       return;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout
           << "info: reduce-scatter weight grad collective issued for layer: "
           << id << ",";
@@ -1507,7 +1562,7 @@ void Layer::issue_weight_grad_comm(
     }
   } else if (weight_grad_comm_type == ComType::None) {
     collective_counter--;
-    if (generator->id == 0) {
+    if (generator->id == 0 && verbose) {
       std::cout << "info: no weight grad collective for layer: " << id
                 << std::endl;
     }

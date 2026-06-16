@@ -15,6 +15,7 @@
 
 #include"FlowsimNetwork.h"
 #include"FlowSim.h"
+#include"FlowSimProfiler.h"
 #include"astra-sim/system/SendPacketEventHandlerData.hh"
 #include"astra-sim/system/RecvPacketEventHadndlerData.hh"
 #include"astra-sim/system/MockNcclLog.h"
@@ -22,6 +23,7 @@
 #include <iomanip>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 
 // Global variable definitions needed for receiver-side event handling (like NS3)
 std::map<std::pair<std::pair<int, int>,int>, AstraSim::ncclFlowTag> receiver_pending_queue;
@@ -42,6 +44,19 @@ std::map<std::pair<int,std::pair<int,int>>,int> waiting_to_notify_receiver;
 static bool fs_trace_deps = [](){
     const char* v = std::getenv("FS_TRACE_DEPS");
     return v && std::strcmp(v, "0") != 0;
+}();
+
+static bool fs_verbose = [](){
+    const char* v = std::getenv("FLOWSIM_VERBOSE");
+    if (!v) {
+        v = std::getenv("FS_VERBOSE");
+    }
+    return v && std::strcmp(v, "0") != 0;
+}();
+
+static bool fs_write_fct = [](){
+    const char* v = std::getenv("FLOWSIM_WRITE_FCT");
+    return !(v && std::strcmp(v, "0") == 0);
 }();
 
 // FCT summary counter
@@ -127,6 +142,48 @@ bool is_receive_finished(int src, int dst, AstraSim::ncclFlowTag flowTag) {
 // Global instance for callback access (simplified for single-node simulation)
 static FlowSimNetWork* global_flowsim_network = nullptr;
 
+static void write_fct_line(
+    const std::string& result_dir,
+    int sender_node,
+    int receiver_node,
+    uint64_t message_size,
+    AstraSim::ncclFlowTag flowTag) {
+    if (!fs_write_fct) {
+        return;
+    }
+    if (fct_output_file == nullptr) {
+        std::string fct_path = result_dir + "fct.txt";
+        fct_output_file = std::fopen(fct_path.c_str(), "w");
+        if (fct_output_file == nullptr) {
+            std::perror(("[FLOWSIM] Unable to open FCT output: " + fct_path).c_str());
+            return;
+        }
+    }
+
+    uint64_t now = static_cast<uint64_t>(FlowSim::Now());
+    uint64_t start_time = now;
+    auto flow_key = std::make_tuple(
+        flowTag.tag_id, flowTag.current_flow_id, sender_node, receiver_node);
+    auto start_it = flow_start_times.find(flow_key);
+    if (start_it != flow_start_times.end()) {
+        start_time = start_it->second;
+        flow_start_times.erase(start_it);
+    }
+    uint64_t fct = now >= start_time ? now - start_time : 0;
+    uint64_t standalone_fct = std::max<uint64_t>(1, fct);
+
+    std::fprintf(
+        fct_output_file,
+        "0b%04x01 0b%04x01 10000 100 %lu %lu %lu %lu\n",
+        sender_node,
+        receiver_node,
+        message_size,
+        start_time,
+        fct,
+        standalone_fct);
+    g_fct_lines_written++;
+}
+
 // (FlowSimCallbackData struct already defined above with receiver_data field)
 
 // Forward declarations of static callbacks
@@ -145,15 +202,20 @@ FlowSimNetWork::~FlowSimNetWork() {
 }
 
 int FlowSimNetWork::sim_finish() {
-    for (auto it = nodeHash.begin(); it != nodeHash.end(); it++) {
-        std::pair<int, int> p = it->first;
-        if (p.second == 0) {
-            std::cout << "All data sent from node " << p.first << " is " << it->second << "\n";
-        } else {
-            std::cout << "All data received by node " << p.first << " is " << it->second << "\n";
+    if (fs_verbose) {
+        for (auto it = nodeHash.begin(); it != nodeHash.end(); it++) {
+            std::pair<int, int> p = it->first;
+            if (p.second == 0) {
+                std::cout << "All data sent from node " << p.first << " is " << it->second << "\n";
+            } else {
+                std::cout << "All data received by node " << p.first << " is " << it->second << "\n";
+            }
         }
     }
     std::cout << "[FCT SUMMARY] lines=" << g_fct_lines_written << std::endl;
+    if (fct_output_file != nullptr) {
+        std::fflush(fct_output_file);
+    }
     return 0;
 }
 
@@ -176,10 +238,11 @@ void FlowSimNetWork::sim_schedule(
 int FlowSimNetWork::sim_send(
     void* buffer, uint64_t count, int type, int dst, int tag,
     AstraSim::sim_request* request, void (*msg_handler)(void* fun_arg), void* fun_arg) {
+    FlowSimProfiler::ScopedTimer timer(FlowSimProfileStage::SimSend);
     
     static int send_count = 0;
     send_count++;
-    if (send_count <= 5 || send_count % 10000 == 0) {
+    if (fs_verbose && (send_count <= 5 || send_count % 10000 == 0)) {
         // CRITICAL FIX: Log at current time (before delay) to match NS3 exactly
         uint64_t current_time = FlowSim::Now();
         std::cout << "[FLOWSIM] SEND #" << send_count << " at time=" << current_time << "ns: "
@@ -259,6 +322,7 @@ int FlowSimNetWork::sim_send(
 
 // Static callback function for FlowSim completion
 static void flowsim_completion_callback(void* arg) {
+    FlowSimProfiler::ScopedTimer timer(FlowSimProfileStage::CompletionCallback);
     FlowSimCallbackData* data = static_cast<FlowSimCallbackData*>(arg);
     
     // Record the actual completion time when callback is triggered
@@ -299,6 +363,7 @@ static void flowsim_receiver_callback(void* arg) {
 }
 
 void FlowSimNetWork::notify_receiver_packet_arrived(int sender_node, int receiver_node, uint64_t message_size, AstraSim::ncclFlowTag flowTag) {
+    FlowSimProfiler::ScopedTimer timer(FlowSimProfileStage::NotifyReceiver);
     MockNcclLog* NcclLog = MockNcclLog::getInstance();
     
     int tag = flowTag.tag_id;
@@ -354,11 +419,12 @@ void FlowSimNetWork::notify_receiver_packet_arrived(int sender_node, int receive
 }
 
 void FlowSimNetWork::notify_sender_sending_finished(int sender_node, int receiver_node, uint64_t message_size, AstraSim::ncclFlowTag flowTag) {
+    FlowSimProfiler::ScopedTimer timer(FlowSimProfileStage::NotifySender);
     static int callback_count = 0;
     callback_count++;
     
     // Add CALLBACK logging to match NS3 pattern (first 5 + every 10000th)
-    if (callback_count <= 5 || callback_count % 10000 == 0) {
+    if (fs_verbose && (callback_count <= 5 || callback_count % 10000 == 0)) {
         std::cout << "[FLOWSIM] CALLBACK #" << callback_count << " at time=" << FlowSim::Now() << "ns: "
                   << "src=" << sender_node << " -> dst=" << receiver_node << ", "
                   << "size=" << message_size << ", tag=" << flowTag.tag_id << std::endl;
@@ -375,6 +441,7 @@ void FlowSimNetWork::notify_sender_sending_finished(int sender_node, int receive
       ehd->flowTag = flowTag;   
       
       if (t2.count == message_size) {
+        write_fct_line(result_dir, sender_node, receiver_node, message_size, flowTag);
         sentHash.erase(skey);
         if (nodeHash.find(make_pair(sender_node, 0)) == nodeHash.end()) {
           nodeHash[make_pair(sender_node, 0)] = message_size;
@@ -408,6 +475,7 @@ int FlowSimNetWork::sim_recv(
     AstraSim::sim_request* request,
     void (*msg_handler)(void* fun_arg),
     void* fun_arg) {
+    FlowSimProfiler::ScopedTimer timer(FlowSimProfileStage::SimRecv);
     
     // Implement proper receiver-side event handling like NS3
     MockNcclLog* NcclLog = MockNcclLog::getInstance();

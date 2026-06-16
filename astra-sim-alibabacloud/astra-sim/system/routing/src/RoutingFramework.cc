@@ -17,6 +17,7 @@ RoutingFramework::RoutingFramework() : topology_() {
 }
 
 bool RoutingFramework::ParseTopology(const std::string& topology_file) {
+    flowsim_node_path_cache_.clear();
     return topology_.ParseFile(topology_file);
 }
 
@@ -85,6 +86,7 @@ std::vector<int> RoutingFramework::GetNextHopInterfaces(int src_node, int dst_no
 }
 
 void RoutingFramework::PrecalculateRoutingTables() {
+    flowsim_node_path_cache_.clear();
     if (!IsTopologyLoaded()) {
         routing_tables_.clear();
         return;
@@ -629,6 +631,19 @@ std::vector<int> RoutingFramework::GetFlowSimPath(const FlowKey& flow_key) const
 }
 
 std::vector<int> RoutingFramework::GetFlowSimPathByNodeIds(int src_node, int dst_node) const {
+    int node_count = topology_.GetNodeCount();
+    if (src_node < 0 || src_node >= node_count || dst_node < 0 || dst_node >= node_count) {
+        return {};
+    }
+
+    uint64_t cache_key =
+        (static_cast<uint64_t>(static_cast<uint32_t>(src_node)) << 32) |
+        static_cast<uint32_t>(dst_node);
+    auto cached = flowsim_node_path_cache_.find(cache_key);
+    if (cached != flowsim_node_path_cache_.end()) {
+        return cached->second;
+    }
+
     // Construct FlowKey consistent with pre-calculation (includes cur_node)
     FlowKey flow_key;
     
@@ -644,8 +659,11 @@ std::vector<int> RoutingFramework::GetFlowSimPathByNodeIds(int src_node, int dst
     flow_key.src_port = 10006;     // Fixed ports used during NS3 path gen
     flow_key.dst_port = 100;
     
-    // Use the existing GetFlowSimPath function
-    return GetFlowSimPath(flow_key);
+    // Use the existing GetFlowSimPath function; cache the result because FlowSim
+    // sends many chunks for the same GPU pairs.
+    std::vector<int> path = GetFlowSimPath(flow_key);
+    flowsim_node_path_cache_[cache_key] = path;
+    return path;
 }
 
 size_t RoutingFramework::GetFlowPathCount() const {
@@ -783,4 +801,4 @@ uint64_t RoutingFramework::GetPairBandwidth(int src_node, int dst_node) const {
     return dst_it->second;
 }
 
-} // namespace AstraSim 
+} // namespace AstraSim

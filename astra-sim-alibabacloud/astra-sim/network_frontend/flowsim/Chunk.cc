@@ -4,7 +4,8 @@
 
 Chunk::Chunk(ChunkSize chunk_size, Route route, Callback callback, CallbackArg callback_arg) noexcept
     : chunk_size(chunk_size), remaining_size(chunk_size), route(std::move(route)),
-      callback(callback), callback_arg(callback_arg), transmission_start_time(0), rate(0), completion_event_id_(0), topology(nullptr) {
+      callback(callback), callback_arg(callback_arg), transmission_start_time(0), rate(0), completion_event_id_(0), topology(nullptr),
+      rate_fixed_epoch_(0) {
         
         // Removed assert calls to avoid compilation issues
         // assert(chunk_size > 0);
@@ -99,8 +100,22 @@ void Chunk::add_active_link_key(const std::pair<DeviceId, DeviceId>& link_key) n
     active_link_keys.push_back(link_key);
 }
 
+void Chunk::add_active_link(Link* link) noexcept {
+    active_links.push_back(link);
+}
+
 const std::vector<std::pair<DeviceId, DeviceId>>& Chunk::get_active_link_keys() const noexcept {
     return active_link_keys;
 }
 
+const std::vector<Link*>& Chunk::get_active_links() const noexcept {
+    return active_links;
+}
 
+bool Chunk::is_rate_fixed(uint64_t epoch) const noexcept {
+    return rate_fixed_epoch_ == epoch;
+}
+
+void Chunk::mark_rate_fixed(uint64_t epoch) noexcept {
+    rate_fixed_epoch_ = epoch;
+}

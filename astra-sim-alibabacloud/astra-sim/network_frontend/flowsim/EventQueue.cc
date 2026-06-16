@@ -1,6 +1,7 @@
 #include "EventQueue.h"
 #include <cassert>
 #include <iostream> 
+#include "FlowSimProfiler.h"
 
 EventQueue::EventQueue() noexcept : current_time(0), next_event_id(0) {
   // Create empty event queue
@@ -17,6 +18,7 @@ bool EventQueue::finished() const noexcept {
 }
 
 void EventQueue::proceed() noexcept {
+  FlowSimProfiler::ScopedTimer timer(FlowSimProfileStage::EventProceed);
   // To proceed, the next event should exist
   assert(!finished());
 
@@ -40,6 +42,7 @@ EventId EventQueue::schedule_event(
     const EventTime event_time,
     const Callback callback,
     const CallbackArg callback_arg) noexcept {
+  FlowSimProfiler::ScopedTimer timer(FlowSimProfileStage::EventSchedule);
   // Time should be at least larger than current time
   //assert(event_time >= current_time);
 
@@ -87,6 +90,7 @@ EventId EventQueue::schedule_event(
 }
 
 void EventQueue::cancel_event(EventId event_id) noexcept {
+  FlowSimProfiler::ScopedTimer timer(FlowSimProfileStage::EventCancel);
   // std::cerr << "Cancelling event with ID " << event_id << std::endl;
   auto it = event_map.find(event_id);
   if (it != event_map.end()) {

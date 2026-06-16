@@ -18,7 +18,7 @@ RingTopology::RingTopology(
   } else if (dimension == Dimension::Horizontal) {
     name = "horizontal";
   }
-  if (id == 0) {
+  if (id == 0 && FlowSimVerboseLoggingEnabled()) {
     std::cout << "ring of node 0, "
               << "id: " << id << " dimension: " << name
               << " total nodes in ring: " << total_nodes_in_ring

@@ -66,6 +66,7 @@ class Topology {
   uint64_t last_batch_time_;                // When the current batch started
   int batch_timeout_event_id_;              // Event ID for batch timeout
   bool recalc_event_scheduled_ = false;     // Ensure single post-batch processing event
+  uint64_t rate_update_epoch_ = 0;
   static constexpr uint64_t BATCH_TIMEOUT_NS = 0; // immediate processing like NS3, but with batched rate updates
   
   // Batch-centric tracking for NCCL operations
@@ -78,6 +79,7 @@ class Topology {
   // Proven chunk-based simulation methods
   void add_chunk_to_links(Chunk* chunk);
   void associate_chunk_with_links(Chunk* chunk);
+  bool activate_pending_chunks(uint64_t current_time);
   void update_link_states();
   double calculate_bottleneck_rate(const std::pair<DeviceId, DeviceId>& link, const std::set<Chunk*>& fixed_chunks);
   double calculate_path_latency(Chunk* chunk);

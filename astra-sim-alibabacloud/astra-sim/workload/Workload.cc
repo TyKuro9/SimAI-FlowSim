@@ -6,9 +6,31 @@ LICENSE file in the root directory of this source tree.
 #include "Workload.hh"
 #include "CSVWriter.hh"
 #include "Layer.hh"
+#include "astra-sim/system/AstraParamParse.hh"
 #include "astra-sim/system/MockNcclLog.h"
 
 namespace AstraSim {
+static bool FlowSimProgressLoggingEnabled() {
+  const char* v = std::getenv("FLOWSIM_PROGRESS");
+  return !v || strcmp(v, "0") != 0;
+}
+
+static const char* WorkloadStateName(Workload::LoopState state) {
+  switch (state) {
+    case Workload::LoopState::Forward_Pass:
+      return "forward";
+    case Workload::LoopState::Weight_Gradient:
+      return "weight_grad";
+    case Workload::LoopState::Input_Gradient:
+      return "input_grad";
+    case Workload::LoopState::Forward_In_BackPass:
+      return "forward_in_backpass";
+    case Workload::LoopState::Wait_For_Sim_Finish:
+      return "wait_for_sim_finish";
+  }
+  return "unknown";
+}
+
 Workload::~Workload() {
   if (end_to_end != nullptr) {
     delete end_to_end;
@@ -46,6 +68,10 @@ Workload::Workload(
   this->generator = generator;
   this->TOTAL_PASS = TOTAL_PASS;
   this->pass_counter = 0;
+  this->last_progress_pass = -1;
+  this->last_progress_index = -1;
+  this->last_progress_state = LoopState::Wait_For_Sim_Finish;
+  this->progress_initialized = false;
   this->index = 0;
   this->waiting_for_comm = 0;
   end_to_end = nullptr;
@@ -84,11 +110,12 @@ void Workload::initialize_stat_files() {
 }
 void Workload::call(EventType event, CallData* data) {
   if (counter > 0) {
-    if(generator->id == 0) std::cout << "counter > 0" << std::endl;
+    if(generator->id == 0 && FlowSimVerboseLoggingEnabled()) std::cout << "counter > 0" << std::endl;
     generator->try_register_event(
         this, EventType::Workload_Wait, NULL, counter);
     return;
   }
+  maybe_report_progress();
   if (parallelismPolicy == ParallelismPolicy::Data) {
     iterate_data_parallel();
   } else if (parallelismPolicy == ParallelismPolicy::Transformer) {
@@ -114,6 +141,35 @@ void Workload::call(EventType event, CallData* data) {
   } else {
     Sys::sys_panic("No known parallelism!");
   }
+}
+
+void Workload::maybe_report_progress() {
+  if (generator == nullptr || generator->id != 0 || layers == nullptr ||
+      SIZE <= 0 || index < 0 || index >= SIZE ||
+      current_state == LoopState::Wait_For_Sim_Finish) {
+    return;
+  }
+
+  UserParam* param = UserParam::getInstance();
+  if (param->mode != ModeType::FLOWSIM || !FlowSimProgressLoggingEnabled()) {
+    return;
+  }
+
+  if (progress_initialized && pass_counter == last_progress_pass &&
+      index == last_progress_index && current_state == last_progress_state) {
+    return;
+  }
+
+  progress_initialized = true;
+  last_progress_pass = pass_counter;
+  last_progress_index = index;
+  last_progress_state = current_state;
+
+  std::cout << "[LAYER] pass=" << pass_counter
+            << " state=" << WorkloadStateName(current_state)
+            << " layer=" << (index + 1) << "/" << SIZE
+            << " name=" << layers[index]->id
+            << " time=" << Sys::boostedTick() << std::endl;
 }
 void Workload::report() {
   double total_compute = 0;
@@ -276,7 +332,7 @@ void Workload::iterate_data_parallel() {
     layers[index]->issue_weight_grad_comm(
         SchedulingPolicy::None, CollectiveBarrier::Non_Blocking);
     if (index == 0) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
         std::cout << "pass: " << pass_counter
                   << " finished at time: " << Sys::boostedTick() << std::endl;
       }
@@ -361,7 +417,7 @@ void Workload::iterate_hybrid_parallel_customized() {
     }
     if (index == -1) {
       index = 0;
-      if (generator->id == 0) {
+      if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
         std::cout << "pass: " << pass_counter
                   << " finished at time: " << Sys::boostedTick() << std::endl;
       }
@@ -451,7 +507,7 @@ void Workload::iterate_hybrid_parallel_data_model() {
     }
     if (index == -1) {
       index = 0;
-      if (generator->id == 0) {
+      if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
         std::cout << "pass: " << pass_counter
                   << " finished at time: " << Sys::boostedTick() << std::endl;
       }
@@ -541,7 +597,7 @@ void Workload::iterate_hybrid_parallel_model_data() {
     }
     if (index == -1) {
       index = 0;
-      if (generator->id == 0) {
+      if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
         std::cout << "pass: " << pass_counter
                   << " finished at time: " << Sys::boostedTick() << std::endl;
       }
@@ -661,7 +717,7 @@ void Workload::iterate_model_parallel() {
     }
     if (index == -1) {
       index = 0;
-      if (generator->id == 0) {
+      if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
         std::cout << "pass: " << pass_counter
                   << " finished at time: " << Sys::boostedTick() << std::endl;
       }
@@ -752,7 +808,7 @@ void Workload::iterate_hybrid_parallel_Transformer() {
     }
     if (index == -1) {
       index = 0;
-      if (generator->id == 0) {
+      if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
         std::cout << "pass: " << pass_counter
                   << " finished at time: " << Sys::boostedTick() << std::endl;
       }
@@ -848,7 +904,7 @@ void Workload::iterate_hybrid_parallel_Transformer_fwd_in_bckwd() {
     }
     if (index == -1) {
       index = 0;
-      if (generator->id == 0) {
+      if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
         std::cout << "pass: " << pass_counter
                   << " finished at time: " << Sys::boostedTick() << std::endl;
       }
@@ -868,7 +924,7 @@ void Workload::iterate_hybrid_parallel_Transformer_fwd_in_bckwd() {
       current_state = LoopState::Forward_In_BackPass;
       checkpoint_initiated = true;
       generator->register_event(this, EventType::General, NULL, 1);
-      if (generator->id == 0) {
+      if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
         std::cout << "***** info, initiating fwd_in_bkwd starting from layer:"
                   << index << " to layer: " << tmp
                   << " ,at time: " << Sys::boostedTick() << std::endl;
@@ -960,7 +1016,7 @@ void Workload::iterate_hybrid_parallel_DLRM() {
       current_state = LoopState::Weight_Gradient;
       index--;
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
       std::cout << "*************************layer changed to: " << index
                 << std::endl;
     }
@@ -986,7 +1042,7 @@ void Workload::iterate_hybrid_parallel_DLRM() {
       return;
     }
     if (index == 0) {
-      if (generator->id == 0) {
+      if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
         std::cout << "pass: " << pass_counter
                   << " finished at time: " << Sys::boostedTick() << std::endl;
       }
@@ -1013,7 +1069,7 @@ void Workload::iterate_hybrid_parallel_DLRM() {
           SchedulingPolicy::HIGHEST, CollectiveBarrier::Non_Blocking);
     }
     index--;
-    if (generator->id == 0) {
+    if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
       std::cout << "*************************layer changed to: " << index
                 << " in ig" << std::endl;
     }
@@ -1165,7 +1221,7 @@ bool Workload::initialize_workload(std::string name) {
         for (size_t i = 1; i < tokens.size(); i = i+1){
           if(tokens[i]=="model_parallel_NPU_group:"){
             model_parallel_npu_group = std::stoi(tokens[i+1]);
-            if (generator->id == 0) {
+            if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
               std::cout <<"model_parallel_NPU_group is " << model_parallel_npu_group << std::endl;
             }
           }else if(tokens[i]=="ep:"){
@@ -1182,7 +1238,7 @@ bool Workload::initialize_workload(std::string name) {
         }
 
         if(parallelismPolicy == ParallelismPolicy::TransformerFwdInBckwd){
-          if (generator->id == 0) {
+          if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
             std::cout << "checkpoints layers are: ";
           }
           for(size_t i = 1; i < tokens.size(); i = i+1){
@@ -1192,14 +1248,14 @@ bool Workload::initialize_workload(std::string name) {
                 int j = 2;
                 int layer = std::stoi(tokens[i+j]);
                 chekpoints[layer] = true;
-                if (generator->id == 0) {
+                if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
                   std::cout << layer << ", ";
                 }
                 j++;
               }
                 
             }else if(tokens[i]=="checkpoint_initiates:"){
-                if (generator->id == 0) {
+                if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
                   std::cout << std::endl;
                   std::cout << "layers initiating fwd_in_bckwd are: ";
                 }
@@ -1208,12 +1264,12 @@ bool Workload::initialize_workload(std::string name) {
                   int j = 2;
                   int layer = std::stoi(tokens[i+j]);
                   need_checkpoint_initiation[layer] = true;
-                  if (generator->id == 0) {
+                  if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
                     std::cout << layer << ", ";
                   }
                   j++;
                 }
-                if (generator->id == 0) {
+                if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
                   std::cout << std::endl;
                 }
               }
@@ -1226,7 +1282,7 @@ bool Workload::initialize_workload(std::string name) {
                       DLRM_LAST_BOTTOM_LAYER = std::stoi(tokens[i+1]);
                     }
                   }
-                if (generator->id == 0) {
+                if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
                   std::cout
                   << "****************** info: DLRM workload last bottom layer is: "
                   << DLRM_LAST_BOTTOM_LAYER << std::endl;
@@ -1250,7 +1306,7 @@ bool Workload::initialize_workload(std::string name) {
       pp_commsize = std::stoi(tokens[i+1]);
     }
   }
-  if (generator->id == 0) {
+  if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
       std::cout <<"pp_commize:"<< pp_commsize << std::endl;
   }
   if(generator->id == 0){
@@ -1479,7 +1535,7 @@ bool Workload::initialize_workload(std::string name) {
         fp_group_type = MockNccl::GroupType::NONE;
       }
     }
-    if (generator->id == 0) {
+    if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
       std::cout << "id: " << id << " , depen: " << depen
                 << " , wg_comp_time: " << wg_compute_time << std::endl;
     }
@@ -1530,7 +1586,7 @@ bool Workload::initialize_workload(std::string name) {
     }
     layers[i] = l;
   }
-  if (generator->id == 0) {
+  if (generator->id == 0 && FlowSimVerboseLoggingEnabled()) {
     std::cout << "type: " << run_type << " ,num passes: " << TOTAL_PASS
               << " ,lines: " << lines
               << " compute scale: " << generator->compute_scale

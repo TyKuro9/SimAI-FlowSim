@@ -5,6 +5,7 @@ LICENSE file in the root directory of this source tree.
 
 #ifndef __COMMON_HH__
 #define __COMMON_HH__
+#include <cstdlib>
 #include <stdio.h>
 #include <string.h>
 #include <string>
@@ -14,6 +15,17 @@ LICENSE file in the root directory of this source tree.
 enum class GPUType { A100, A800, H100, H800, NONE };
 
 namespace AstraSim {
+inline bool FlowSimVerboseLoggingEnabled() {
+  static bool enabled = []() {
+    const char* v = std::getenv("FLOWSIM_VERBOSE");
+    if (!v) {
+      v = std::getenv("FS_VERBOSE");
+    }
+    return v && strcmp(v, "0") != 0;
+  }();
+  return enabled;
+}
+
 #define CLOCK_PERIOD 1
 #define FREQ (1000.0 / CLOCK_PERIOD)
 #define GBps 1.0 / (1024 * 1024 * 1024)

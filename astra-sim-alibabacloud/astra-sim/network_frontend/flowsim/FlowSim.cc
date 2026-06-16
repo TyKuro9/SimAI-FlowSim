@@ -8,6 +8,7 @@ LICENSE file in the root directory of this source tree.
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include "FlowSimProfiler.h"
 
 using namespace std;
 
@@ -27,6 +28,7 @@ void FlowSim::SetRoutingFramework(std::unique_ptr<AstraSim::RoutingFramework> ro
 }
 
 void FlowSim::Run() {
+    FlowSimProfiler::ScopedTimer timer(FlowSimProfileStage::Run);
     int iteration = 0;
     
     while (true) {
@@ -62,6 +64,7 @@ double FlowSim::Now(){
 }
 
 void FlowSim::Send(int src, int dst, uint64_t size, int tag, Callback callback, CallbackArg callbackArg) {
+    FlowSimProfiler::ScopedTimer send_timer(FlowSimProfileStage::SendTotal);
     // Send latency is now handled at FlowsimNetwork.cc level for consistency with NS3
     
     // Check AS_NVLS_ENABLE for hardware acceleration simulation
@@ -76,14 +79,21 @@ void FlowSim::Send(int src, int dst, uint64_t size, int tag, Callback callback, 
     }
     
     // Get pre-calculated path from routing framework
-    std::vector<int> node_path = routing_framework_->GetFlowSimPathByNodeIds(src, dst);
+    std::vector<int> node_path;
+    {
+        FlowSimProfiler::ScopedTimer route_timer(FlowSimProfileStage::RouteLookup);
+        node_path = routing_framework_->GetFlowSimPathByNodeIds(src, dst);
+    }
     if (node_path.empty()) return;
     
     // Convert to device route
     Route route;
-    for (int node_id : node_path) {
-        if (node_id >= 0 && node_id < topology->get_devices_count()) {
-            route.push_back(topology->get_device(node_id));
+    {
+        FlowSimProfiler::ScopedTimer build_timer(FlowSimProfileStage::RouteBuild);
+        for (int node_id : node_path) {
+            if (node_id >= 0 && node_id < topology->get_devices_count()) {
+                route.push_back(topology->get_device(node_id));
+            }
         }
     }
     

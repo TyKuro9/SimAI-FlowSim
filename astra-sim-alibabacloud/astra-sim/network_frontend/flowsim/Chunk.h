@@ -9,6 +9,7 @@
 
 // Forward declarations
 using DeviceId = int;
+class Link;
 
 /**
  * Chunk class represents a chunk.
@@ -52,7 +53,11 @@ class Chunk {
   
   // Methods for efficient link management
   void add_active_link_key(const std::pair<DeviceId, DeviceId>& link_key) noexcept;
+  void add_active_link(Link* link) noexcept;
   [[nodiscard]] const std::vector<std::pair<DeviceId, DeviceId>>& get_active_link_keys() const noexcept;
+  [[nodiscard]] const std::vector<Link*>& get_active_links() const noexcept;
+  [[nodiscard]] bool is_rate_fixed(uint64_t epoch) const noexcept;
+  void mark_rate_fixed(uint64_t epoch) noexcept;
   
 
 
@@ -61,12 +66,14 @@ class Chunk {
   ChunkSize remaining_size;
   Route route;
   std::vector<std::pair<DeviceId, DeviceId>> active_link_keys; // Track which links this chunk is active on
+  std::vector<Link*> active_links;
   Callback callback;
   CallbackArg callback_arg;
   EventTime transmission_start_time;
   double rate;
   EventId completion_event_id_;
   Topology* topology;
+  uint64_t rate_fixed_epoch_;
 };
 
 #endif // _CHUNK_

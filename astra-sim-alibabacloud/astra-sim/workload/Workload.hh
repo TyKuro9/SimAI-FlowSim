@@ -72,6 +72,10 @@ class Workload : Callable {
   int TOTAL_PASS;
   int DLRM_LAST_BOTTOM_LAYER;
   int pass_counter;
+  int last_progress_pass;
+  int last_progress_index;
+  LoopState last_progress_state;
+  bool progress_initialized;
   int pending_collectives;
   int model_parallel_npu_group;   // TP Size
   int expert_parallel_npu_group;  //Ep Size
@@ -111,6 +115,7 @@ class Workload : Callable {
   void fire();
   void report();
   void check_for_sim_end();
+  void maybe_report_progress();
   static int get_layer_numbers(std::string workload_input);
   CSVWriter* detailed;
   CSVWriter* end_to_end;

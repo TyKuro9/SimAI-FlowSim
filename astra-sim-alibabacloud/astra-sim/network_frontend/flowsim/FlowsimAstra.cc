@@ -19,6 +19,7 @@
 #include<vector>
 
 #include "astra-sim/system/Sys.hh"
+#include "astra-sim/system/AstraParamParse.hh"
 #include "astra-sim/system/MockNcclLog.h"
 #include "astra-sim/system/AstraComputeAPI.hh"
 #include "astra-sim/system/Common.hh"  // For GPUType enum
@@ -26,6 +27,7 @@
 
 #include "FlowsimNetwork.h"
 #include "FlowSim.h"
+#include "FlowSimProfiler.h"
 #include "TopologyBuilder.h"
 #include "Topology.h"
 #include "Type.h"
@@ -33,6 +35,8 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <csignal>
+#include <cstdlib>
 
 #define RESULT_PATH "./simai_flowsim_"
 // WORKLOAD_PATH removed - using direct workload path like NS-3
@@ -102,11 +106,26 @@ static int user_param_prase(int argc,char * argv[],struct user_param* user_param
   return 0 ;
 }
 
+static void flowsim_profile_signal_handler(int signal_number) {
+  std::cout << "[FLOWSIM PROFILE] interrupted signal=" << signal_number
+            << std::endl;
+  FlowSimProfiler::PrintSummary();
+  std::exit(128 + signal_number);
+}
+
 int main(int argc,char *argv[]) {
+  if (FlowSimProfiler::Enabled()) {
+    std::signal(SIGTERM, flowsim_profile_signal_handler);
+    std::signal(SIGINT, flowsim_profile_signal_handler);
+    std::atexit(FlowSimProfiler::PrintSummary);
+  }
+
   struct user_param user_param;
   if(user_param_prase(argc,argv,&user_param)){
     return -1;
   }
+
+  UserParam::getInstance()->mode = ModeType::FLOWSIM;
   
   // Create result directory once at startup
   std::string mkdir_cmd = "mkdir -p " + user_param.result_dir;
@@ -263,11 +282,27 @@ int main(int argc,char *argv[]) {
   }
   
   FlowSim::Run();
+
+  int drained_streams = 0;
+  do {
+    drained_streams = 0;
+    for (auto* system : systems) {
+      if (system != nullptr) {
+        drained_streams += system->drain_finished_streams();
+      }
+    }
+    if (drained_streams > 0) {
+      std::cout << "[FLOWSIM] Drained " << drained_streams
+                << " finished streams after event queue became empty"
+                << std::endl;
+    }
+  } while (drained_streams > 0);
   
   // Print data summary once (nodeHash is global, shared across all networks)
   if (!networks.empty()) {
     networks[0]->sim_finish();
   }
+  FlowSimProfiler::PrintSummary();
   
   // Print routing statistics (same as NS3)
   std::cout << "\n[SIMULATION COMPLETE] Printing routing statistics..." << std::endl;

@@ -237,7 +237,7 @@ Sys::Sys(
   concurrent_streams =
       (int)std::ceil(((double)active_chunks_per_dimension) / queues_per_dim[0]);
   active_first_phase = 100000000;
-  if (id == 0) {
+  if (id == 0 && FlowSimVerboseLoggingEnabled()) {
     std::cout
         << "The final active chunks per dimension 1 after allocating to queues is: "
         << concurrent_streams * queues_per_dim[0] << std::endl;
@@ -1418,7 +1418,7 @@ DataSet* Sys::generate_collective(
     EventType event,
     Callable* layer_ptr ) {
   uint64_t chunk_size = determine_chunk_size(size, collective_type);
-  if(id == 0) std::cout << "chunk size is: " << chunk_size << " , size is: " << size << " , layer_num is: " << layer_num << " , node: " << id << std::endl;
+  if(id == 0 && FlowSimVerboseLoggingEnabled()) std::cout << "chunk size is: " << chunk_size << " , size is: " << size << " , layer_num is: " << layer_num << " , node: " << id << std::endl;
   uint64_t recommended_chunk_size = chunk_size;
   int streams = ceil(((double)size) / chunk_size);
   int64_t tmp;
@@ -1676,8 +1676,9 @@ void Sys::call_events() {
   event_queue.erase(Sys::boostedTick());
   cs.ExitSection();
   }
-  FINISH_CHECK: if ((finished_workloads == 1 && event_queue.size() == 0 && pending_sends.size() == 0) ||
-      initialized == false) {
+  FINISH_CHECK: if (NI->get_backend_type() != AstraNetworkAPI::BackendType::FlowSim &&
+      ((finished_workloads == 1 && event_queue.size() == 0 && pending_sends.size() == 0) ||
+       initialized == false)) {
     delete this;
   }
 
@@ -1786,6 +1787,28 @@ void Sys::proceed_to_next_vnet_baseline(StreamBaseline* stream) {
   scheduler_unit->notify_stream_added(stream->current_queue_id);
 
   NcclLog->writeLog(NcclLogLevel::DEBUG,"proceed_to_next_vnet_baseline :: exit");
+}
+
+int Sys::drain_finished_streams() {
+  std::vector<StreamBaseline*> finished_streams;
+  for (auto& queue_entry : active_Streams) {
+    for (BaseStream* stream : queue_entry.second) {
+      if (stream == nullptr) {
+        continue;
+      }
+      if (stream->phases_to_go.empty() &&
+          (stream->state == StreamState::Ready ||
+           stream->state == StreamState::Executing ||
+           stream->state == StreamState::Zombie)) {
+        finished_streams.push_back(static_cast<StreamBaseline*>(stream));
+      }
+    }
+  }
+
+  for (StreamBaseline* stream : finished_streams) {
+    proceed_to_next_vnet_baseline(stream);
+  }
+  return static_cast<int>(finished_streams.size());
 }
 void Sys::exiting() {}
 void Sys::insert_stream(std::list<BaseStream*>* queue, BaseStream* baseStream) {

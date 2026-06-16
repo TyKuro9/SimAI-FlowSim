@@ -99,6 +99,7 @@ public:
 private:
     TopologyParser topology_;
     std::unordered_map<FlowKey, uint32_t, FlowKeyHash> flow_to_path_map_;
+    mutable std::unordered_map<uint64_t, std::vector<int>> flowsim_node_path_cache_;
     std::map<int, std::map<int, std::vector<int>>> next_hop_tables_;
     std::map<int, std::unordered_map<uint32_t, std::vector<int>>> routing_tables_;
     uint32_t ecmp_seed_;
@@ -121,4 +122,4 @@ private:
 
 } // namespace AstraSim
 
-#endif // __ROUTINGFRAMEWORK_H__ 
+#endif // __ROUTINGFRAMEWORK_H__
