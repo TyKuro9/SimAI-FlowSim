@@ -5,7 +5,8 @@
 Chunk::Chunk(ChunkSize chunk_size, Route route, Callback callback, CallbackArg callback_arg) noexcept
     : chunk_size(chunk_size), remaining_size(chunk_size), route(std::move(route)),
       callback(callback), callback_arg(callback_arg), transmission_start_time(0), rate(0), completion_event_id_(0), topology(nullptr),
-      rate_fixed_epoch_(0) {
+      rate_fixed_epoch_(0), bottleneck_epoch_(0), bottleneck_link_key_({-1, -1}), bottleneck_rate_(0.0),
+      pxn_generated_(false) {
         
         // Removed assert calls to avoid compilation issues
         // assert(chunk_size > 0);
@@ -118,4 +119,33 @@ bool Chunk::is_rate_fixed(uint64_t epoch) const noexcept {
 
 void Chunk::mark_rate_fixed(uint64_t epoch) noexcept {
     rate_fixed_epoch_ = epoch;
+}
+
+void Chunk::set_bottleneck(
+    uint64_t epoch,
+    const std::pair<DeviceId, DeviceId>& link_key,
+    double rate) noexcept {
+    bottleneck_epoch_ = epoch;
+    bottleneck_link_key_ = link_key;
+    bottleneck_rate_ = rate;
+}
+
+uint64_t Chunk::get_bottleneck_epoch() const noexcept {
+    return bottleneck_epoch_;
+}
+
+const std::pair<DeviceId, DeviceId>& Chunk::get_bottleneck_link_key() const noexcept {
+    return bottleneck_link_key_;
+}
+
+double Chunk::get_bottleneck_rate() const noexcept {
+    return bottleneck_rate_;
+}
+
+void Chunk::set_pxn_generated(bool pxn_generated) noexcept {
+    pxn_generated_ = pxn_generated;
+}
+
+bool Chunk::is_pxn_generated() const noexcept {
+    return pxn_generated_;
 }

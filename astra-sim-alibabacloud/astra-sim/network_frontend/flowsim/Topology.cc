@@ -8,6 +8,9 @@
 #include <iomanip> // Required for std::fixed and std::setprecision
 #include <cstdlib>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <queue>
@@ -36,19 +39,212 @@ static inline double fs_apply_serialization_overhead(double bytes) {
     return bytes + static_cast<double>(n_pkts) * static_cast<double>(hdr);
 }
 
+static bool fs_bottleneck_trace_enabled() {
+    static bool enabled = []() {
+        const char* enabled_env = std::getenv("FLOWSIM_BOTTLENECK_TRACE");
+        return enabled_env != nullptr && std::strcmp(enabled_env, "0") != 0;
+    }();
+    return enabled;
+}
+
+static FILE* fs_bottleneck_trace_file() {
+    static bool initialized = false;
+    static FILE* file = nullptr;
+    if (!fs_bottleneck_trace_enabled()) {
+        return nullptr;
+    }
+    if (initialized) {
+        return file;
+    }
+    initialized = true;
+
+    const char* path_env = std::getenv("FLOWSIM_BOTTLENECK_TRACE_FILE");
+    const char* path =
+        (path_env != nullptr && std::strlen(path_env) > 0)
+            ? path_env
+            : "flowsim_bottleneck_trace.csv";
+    file = std::fopen(path, "w");
+    if (file == nullptr) {
+        std::perror("[FLOWSIM] Unable to open bottleneck trace");
+        return nullptr;
+    }
+    std::fprintf(
+        file,
+        "time_ns,src,dst,chunk_size,remaining_size,rate,"
+        "bottleneck_src,bottleneck_dst,bottleneck_rate,bottleneck_category,path_hops,"
+        "pxn_generated,cross_server,same_rail,path_weight,"
+        "bottleneck_active_chunks,bottleneck_total_weight\n");
+    return file;
+}
+
+static double fs_parse_multiplier_env(
+    const char* primary_name,
+    const char* fallback_name = nullptr) {
+    const char* value = std::getenv(primary_name);
+    if ((value == nullptr || std::strlen(value) == 0) && fallback_name != nullptr) {
+        value = std::getenv(fallback_name);
+    }
+    if (value == nullptr || std::strlen(value) == 0) {
+        return 1.0;
+    }
+    char* end = nullptr;
+    double multiplier = std::strtod(value, &end);
+    if (end == value || multiplier <= 0.0 || !std::isfinite(multiplier)) {
+        std::cerr << "[FLOWSIM] Invalid " << primary_name << "=" << value
+                  << ", expected positive finite multiplier" << std::endl;
+        std::abort();
+    }
+    return multiplier;
+}
+
+static bool fs_parse_optional_multiplier_env(
+    const char* name,
+    double* multiplier_out) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || std::strlen(value) == 0) {
+        return false;
+    }
+    char* end = nullptr;
+    double multiplier = std::strtod(value, &end);
+    if (end == value || multiplier <= 0.0 || !std::isfinite(multiplier)) {
+        std::cerr << "[FLOWSIM] Invalid " << name << "=" << value
+                  << ", expected positive finite multiplier" << std::endl;
+        std::abort();
+    }
+    *multiplier_out = multiplier;
+    return true;
+}
+
+static double fs_parse_multiplier_env_or_default(
+    const char* name,
+    double default_multiplier) {
+    double multiplier = default_multiplier;
+    if (fs_parse_optional_multiplier_env(name, &multiplier)) {
+        return multiplier;
+    }
+    return default_multiplier;
+}
+
+static double fs_hop_scoped_multiplier(
+    const char* base_name,
+    size_t path_hops,
+    double default_multiplier) {
+    if (path_hops == 0 || path_hops > 9999) {
+        return default_multiplier;
+    }
+    char scoped_name[160];
+    std::snprintf(scoped_name, sizeof(scoped_name), "%s_HOPS%zu", base_name, path_hops);
+    return fs_parse_multiplier_env_or_default(scoped_name, default_multiplier);
+}
+
+static double fs_local_nvswitch_bw_multiplier() {
+    static double multiplier =
+        fs_parse_multiplier_env("FLOWSIM_LOCAL_NVSWITCH_BW_MULTIPLIER");
+    return multiplier;
+}
+
+static double fs_gpu_switch_bw_multiplier() {
+    static double multiplier =
+        fs_parse_multiplier_env("FLOWSIM_GPU_SWITCH_BW_MULTIPLIER");
+    return multiplier;
+}
+
+static double fs_switch_switch_bw_multiplier() {
+    static double multiplier = fs_parse_multiplier_env(
+        "FLOWSIM_SWITCH_SWITCH_BW_MULTIPLIER",
+        "FLOWSIM_FABRIC_BW_MULTIPLIER");
+    return multiplier;
+}
+
+static double fs_link_bw_multiplier_for_category(const char* category) {
+    if (std::strcmp(category, "local_nvswitch") == 0) {
+        return fs_local_nvswitch_bw_multiplier();
+    }
+    if (std::strcmp(category, "gpu_switch") == 0) {
+        return fs_gpu_switch_bw_multiplier();
+    }
+    if (std::strcmp(category, "switch_switch") == 0) {
+        return fs_switch_switch_bw_multiplier();
+    }
+    return 1.0;
+}
+
+static double fs_cross_rail_switch_switch_weight() {
+    static double weight =
+        fs_parse_multiplier_env("FLOWSIM_CROSS_RAIL_SWITCH_SWITCH_WEIGHT");
+    return weight;
+}
+
+static double fs_pxn_same_rail_switch_switch_weight() {
+    static double weight =
+        fs_parse_multiplier_env("FLOWSIM_PXN_SAME_RAIL_SWITCH_SWITCH_WEIGHT");
+    return weight;
+}
+
+static double fs_direct_cross_rail_switch_switch_weight() {
+    static double weight = fs_parse_multiplier_env_or_default(
+        "FLOWSIM_DIRECT_CROSS_RAIL_SWITCH_SWITCH_WEIGHT",
+        fs_cross_rail_switch_switch_weight());
+    return weight;
+}
+
+static double fs_pxn_same_rail_switch_switch_weight_for_hops(size_t path_hops) {
+    double base_weight = fs_pxn_same_rail_switch_switch_weight();
+    return fs_hop_scoped_multiplier(
+        "FLOWSIM_PXN_SAME_RAIL_SWITCH_SWITCH_WEIGHT",
+        path_hops,
+        base_weight);
+}
+
+static double fs_direct_cross_rail_switch_switch_weight_for_hops(size_t path_hops) {
+    double base_weight = fs_direct_cross_rail_switch_switch_weight();
+    return fs_hop_scoped_multiplier(
+        "FLOWSIM_DIRECT_CROSS_RAIL_SWITCH_SWITCH_WEIGHT",
+        path_hops,
+        base_weight);
+}
+
 void Topology::set_event_queue(std::shared_ptr<EventQueue> event_queue) noexcept {
     assert(event_queue != nullptr);
     Topology::event_queue = std::move(event_queue);
 }
 
 Topology::Topology(int devices_count, int npus_count) noexcept 
-    : npus_count(-1), devices_count(-1), dims_count(-1), 
+    : Topology(devices_count, npus_count, -1, -1) {}
+
+Topology::Topology(
+    int devices_count,
+    int npus_count,
+    int nvswitch_count,
+    int switch_count) noexcept
+    : npus_count(-1), devices_count(-1), nvswitch_count(-1), switch_count(-1), dims_count(-1),
       last_batch_time_(0), batch_timeout_event_id_(0) {
     npus_count_per_dim = {};
     this->devices_count = devices_count;
     this->npus_count = npus_count;
+    this->nvswitch_count = nvswitch_count;
+    this->switch_count = switch_count;
     for (int i = 0; i < devices_count; ++i) {
         devices.push_back(std::make_shared<Device>(i));
+    }
+    if (fs_local_nvswitch_bw_multiplier() != 1.0 ||
+        fs_gpu_switch_bw_multiplier() != 1.0 ||
+        fs_switch_switch_bw_multiplier() != 1.0 ||
+        fs_cross_rail_switch_switch_weight() != 1.0 ||
+        fs_direct_cross_rail_switch_switch_weight() !=
+            fs_cross_rail_switch_switch_weight() ||
+        fs_pxn_same_rail_switch_switch_weight() != 1.0) {
+        std::cout << "[FLOWSIM] link bandwidth multipliers"
+                  << " local_nvswitch=" << fs_local_nvswitch_bw_multiplier()
+                  << " gpu_switch=" << fs_gpu_switch_bw_multiplier()
+                  << " switch_switch=" << fs_switch_switch_bw_multiplier()
+                  << " cross_rail_switch_switch_weight="
+                  << fs_cross_rail_switch_switch_weight()
+                  << " direct_cross_rail_switch_switch_weight="
+                  << fs_direct_cross_rail_switch_switch_weight()
+                  << " pxn_same_rail_switch_switch_weight="
+                  << fs_pxn_same_rail_switch_switch_weight()
+                  << std::endl;
     }
 }
 
@@ -116,6 +312,10 @@ std::shared_ptr<Device> Topology::get_device(int index) {
     return this->devices.at(index);
 }
 
+bool Topology::has_link(DeviceId src, DeviceId dest) const noexcept {
+    return link_map.find(std::make_pair(src, dest)) != link_map.end();
+}
+
 // Proven chunk-based simulation methods (from flowsim-old)
 
 void Topology::update_link_states() {
@@ -129,6 +329,7 @@ void Topology::update_link_states() {
 
     struct LinkState {
         double remaining_bandwidth;
+        double unfixed_weight;
         int unfixed_chunks;
         uint64_t version;
     };
@@ -160,11 +361,10 @@ void Topology::update_link_states() {
     auto push_link_fair_share = [&](Link* link,
                                     const std::pair<DeviceId, DeviceId>& link_key,
                                     const LinkState& state) {
-        if (state.unfixed_chunks <= 0) {
+        if (state.unfixed_chunks <= 0 || state.unfixed_weight <= 0.0) {
             return;
         }
-        double fair_rate =
-            state.remaining_bandwidth / static_cast<double>(state.unfixed_chunks);
+        double fair_rate = state.remaining_bandwidth / state.unfixed_weight;
         if (fair_rate > 0 && std::isfinite(fair_rate)) {
             fair_share_heap.push(LinkFairShare{fair_rate, link, link_key, state.version});
         }
@@ -177,10 +377,18 @@ void Topology::update_link_states() {
             continue;
         }
         Link* link = link_it->second.get();
+        double unfixed_weight = 0.0;
+        for (Chunk* chunk : link->active_chunks) {
+            unfixed_weight += chunk_weight_on_link(chunk, link_key);
+        }
+        double bandwidth_multiplier =
+            fs_link_bw_multiplier_for_category(
+                link_category(link_key.first, link_key.second));
         link_states.emplace(
             link,
             LinkState{
-                link->get_bandwidth(),
+                link->get_bandwidth() * bandwidth_multiplier,
+                unfixed_weight,
                 static_cast<int>(link->active_chunks.size()),
                 0});
         push_link_fair_share(link, link_key, link_states[link]);
@@ -205,7 +413,9 @@ void Topology::update_link_states() {
                 continue;
             }
             const LinkState& state = state_it->second;
-            if (state.version != candidate.version || state.unfixed_chunks <= 0) {
+            if (state.version != candidate.version ||
+                state.unfixed_chunks <= 0 ||
+                state.unfixed_weight <= 0.0) {
                 continue;
             }
             min_fair_rate = candidate.fair_rate;
@@ -240,6 +450,7 @@ void Topology::update_link_states() {
             if (!chunk->is_rate_fixed(epoch)) {
                 chunk->mark_rate_fixed(epoch);
                 chunk->set_rate(min_fair_rate);
+                chunk->set_bottleneck(epoch, bottleneck_link, min_fair_rate);
                 newly_fixed_chunks.push_back(chunk);
                 fixed_chunks_count++;
             }
@@ -258,7 +469,13 @@ void Topology::update_link_states() {
                     state_it->second.unfixed_chunks <= 0) {
                     continue;
                 }
-                state_it->second.remaining_bandwidth -= min_fair_rate;
+                double chunk_weight = chunk_weight_on_link(chunk, chunk_link_keys[i]);
+                state_it->second.remaining_bandwidth -= min_fair_rate * chunk_weight;
+                state_it->second.unfixed_weight -= chunk_weight;
+                if (state_it->second.unfixed_weight < 0.0 &&
+                    state_it->second.unfixed_weight > -1e-9) {
+                    state_it->second.unfixed_weight = 0.0;
+                }
                 state_it->second.unfixed_chunks--;
                 state_it->second.version++;
                 push_link_fair_share(link, chunk_link_keys[i], state_it->second);
@@ -389,6 +606,149 @@ void Topology::remove_chunk_from_links(Chunk* chunk) {
     
     // NOTE: Rate updates happen at batch level in post_batch_completion_callback(),
     // not per individual completion for efficiency with massive NCCL flows
+}
+
+const char* Topology::node_type_name(DeviceId node) const noexcept {
+    if (node < 0 || node >= devices_count) {
+        return "unknown";
+    }
+    if (node < npus_count) {
+        return "gpu";
+    }
+    if (nvswitch_count > 0 && node < npus_count + nvswitch_count) {
+        return "nvswitch";
+    }
+    if (switch_count > 0 && node < npus_count + nvswitch_count + switch_count) {
+        return "switch";
+    }
+    return "unknown";
+}
+
+const char* Topology::link_category(DeviceId src, DeviceId dst) const noexcept {
+    const char* src_type = node_type_name(src);
+    const char* dst_type = node_type_name(dst);
+    if (std::strcmp(src_type, "nvswitch") == 0 ||
+        std::strcmp(dst_type, "nvswitch") == 0) {
+        return "local_nvswitch";
+    }
+    if (std::strcmp(src_type, "switch") == 0 &&
+        std::strcmp(dst_type, "switch") == 0) {
+        return "switch_switch";
+    }
+    if ((std::strcmp(src_type, "gpu") == 0 &&
+         std::strcmp(dst_type, "switch") == 0) ||
+        (std::strcmp(src_type, "switch") == 0 &&
+         std::strcmp(dst_type, "gpu") == 0)) {
+        return "gpu_switch";
+    }
+    return "other";
+}
+
+double Topology::chunk_weight_on_link(
+    Chunk* chunk,
+    const std::pair<DeviceId, DeviceId>& link_key) const noexcept {
+    if (chunk == nullptr ||
+        std::strcmp(link_category(link_key.first, link_key.second), "switch_switch") != 0) {
+        return 1.0;
+    }
+
+    double cross_rail_weight = fs_cross_rail_switch_switch_weight();
+    double direct_cross_rail_weight = fs_direct_cross_rail_switch_switch_weight();
+    double pxn_same_rail_weight = fs_pxn_same_rail_switch_switch_weight();
+    if ((cross_rail_weight == 1.0 &&
+         direct_cross_rail_weight == 1.0 &&
+         pxn_same_rail_weight == 1.0) ||
+        nvswitch_count <= 0) {
+        return 1.0;
+    }
+
+    int gpus_per_server = npus_count / nvswitch_count;
+    if (gpus_per_server <= 0) {
+        return 1.0;
+    }
+
+    const auto& route = chunk->get_route();
+    if (route.empty()) {
+        return 1.0;
+    }
+
+    size_t path_hops = route.size() > 0 ? route.size() - 1 : 0;
+    int src = route.front()->get_id();
+    int dst = route.back()->get_id();
+    if (src < 0 || dst < 0 || src >= npus_count || dst >= npus_count) {
+        return 1.0;
+    }
+    bool cross_server = src / gpus_per_server != dst / gpus_per_server;
+    bool same_rail = src % gpus_per_server == dst % gpus_per_server;
+    if (chunk->is_pxn_generated() && cross_server && same_rail) {
+        return fs_pxn_same_rail_switch_switch_weight_for_hops(path_hops);
+    }
+    if (!cross_server) {
+        return 1.0;
+    }
+    if (same_rail) {
+        return 1.0;
+    }
+    return fs_direct_cross_rail_switch_switch_weight_for_hops(path_hops);
+}
+
+void Topology::write_bottleneck_trace(Chunk* chunk) noexcept {
+    FILE* file = fs_bottleneck_trace_file();
+    if (file == nullptr || chunk == nullptr) {
+        return;
+    }
+
+    const auto& route = chunk->get_route();
+    if (route.empty()) {
+        return;
+    }
+    int src = route.front()->get_id();
+    int dst = route.back()->get_id();
+    auto bottleneck = chunk->get_bottleneck_link_key();
+    const char* category = link_category(bottleneck.first, bottleneck.second);
+    size_t path_hops = route.size() > 0 ? route.size() - 1 : 0;
+    int gpus_per_server =
+        nvswitch_count > 0 ? npus_count / nvswitch_count : 0;
+    bool valid_gpu_pair =
+        gpus_per_server > 0 &&
+        src >= 0 && dst >= 0 &&
+        src < npus_count && dst < npus_count;
+    bool cross_server =
+        valid_gpu_pair && src / gpus_per_server != dst / gpus_per_server;
+    bool same_rail =
+        valid_gpu_pair && src % gpus_per_server == dst % gpus_per_server;
+    double path_weight = chunk_weight_on_link(chunk, bottleneck);
+    int bottleneck_active_chunks = 0;
+    double bottleneck_total_weight = 0.0;
+    auto link_it = link_map.find(bottleneck);
+    if (link_it != link_map.end() && link_it->second != nullptr) {
+        bottleneck_active_chunks =
+            static_cast<int>(link_it->second->active_chunks.size());
+        for (Chunk* active_chunk : link_it->second->active_chunks) {
+            bottleneck_total_weight += chunk_weight_on_link(active_chunk, bottleneck);
+        }
+    }
+
+    std::fprintf(
+        file,
+        "%llu,%d,%d,%llu,%llu,%.9f,%d,%d,%.9f,%s,%zu,%d,%d,%d,%.9f,%d,%.9f\n",
+        static_cast<unsigned long long>(event_queue->get_current_time()),
+        src,
+        dst,
+        static_cast<unsigned long long>(chunk->get_size()),
+        static_cast<unsigned long long>(chunk->get_remaining_size()),
+        chunk->get_rate(),
+        bottleneck.first,
+        bottleneck.second,
+        chunk->get_bottleneck_rate(),
+        category,
+        path_hops,
+        chunk->is_pxn_generated() ? 1 : 0,
+        cross_server ? 1 : 0,
+        same_rail ? 1 : 0,
+        path_weight,
+        bottleneck_active_chunks,
+        bottleneck_total_weight);
 }
 
 bool Topology::activate_pending_chunks(uint64_t current_time) {
@@ -551,6 +911,8 @@ void Topology::chunk_completion_callback(void* arg) noexcept {
     FlowSimProfiler::ScopedTimer timer(FlowSimProfileStage::ChunkCompletionCallback);
     Chunk* chunk = static_cast<Chunk*>(arg);
     Topology* topology = chunk->get_topology();
+
+    topology->write_bottleneck_trace(chunk);
 
     // Call ASTRA-Sim callback FIRST (this is critical!)
     chunk->invoke_callback();

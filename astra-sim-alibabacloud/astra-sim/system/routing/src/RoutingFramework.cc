@@ -9,8 +9,216 @@ LICENSE file in the root directory of this source tree.
 #include <algorithm>
 #include <queue>
 #include <set>
+#include <cstdlib>
+#include <cstring>
+#include <cctype>
+#include <string>
 
 namespace AstraSim {
+
+enum class FlowSimEcmpSeedMode {
+    SrcIp,
+    NodeId,
+};
+
+enum class FlowSimRoutingPolicy {
+    Legacy,
+    Candidate,
+    Ns3PerHop,
+};
+
+static std::string normalize_env_value(const char* value) {
+    std::string normalized = value ? value : "";
+    std::transform(
+        normalized.begin(),
+        normalized.end(),
+        normalized.begin(),
+        [](unsigned char c) { return std::tolower(c); });
+    return normalized;
+}
+
+static FlowSimEcmpSeedMode flowsim_ecmp_seed_mode() {
+    static FlowSimEcmpSeedMode mode = []() {
+        const char* seed_env = std::getenv("FLOWSIM_ECMP_SEED");
+        if (seed_env == nullptr || std::strlen(seed_env) == 0) {
+            seed_env = std::getenv("AS_FLOWSIM_ECMP_SEED");
+        }
+
+        std::string seed_value = normalize_env_value(seed_env);
+        if (seed_value.empty() || seed_value == "srcip" ||
+            seed_value == "source_ip" || seed_value == "source-ip") {
+            return FlowSimEcmpSeedMode::SrcIp;
+        }
+        if (seed_value == "node" || seed_value == "nodeid" ||
+            seed_value == "node_id" || seed_value == "ns3") {
+            return FlowSimEcmpSeedMode::NodeId;
+        }
+
+        std::cerr << "[ROUTING] Unknown FLOWSIM_ECMP_SEED=" << seed_value
+                  << ", expected srcip/node" << std::endl;
+        std::abort();
+    }();
+    return mode;
+}
+
+static const char* flowsim_ecmp_seed_mode_name() {
+    switch (flowsim_ecmp_seed_mode()) {
+        case FlowSimEcmpSeedMode::SrcIp:
+            return "srcip";
+        case FlowSimEcmpSeedMode::NodeId:
+            return "node";
+    }
+    return "unknown";
+}
+
+static uint32_t flowsim_ecmp_seed(int current_node, uint32_t src_ip) {
+    if (flowsim_ecmp_seed_mode() == FlowSimEcmpSeedMode::NodeId) {
+        return static_cast<uint32_t>(current_node);
+    }
+    return src_ip;
+}
+
+static uint16_t flowsim_ecmp_src_port() {
+    static uint16_t src_port = []() {
+        const char* port_env = std::getenv("FLOWSIM_ECMP_SRC_PORT");
+        if (port_env == nullptr || std::strlen(port_env) == 0) {
+            port_env = std::getenv("AS_FLOWSIM_ECMP_SRC_PORT");
+        }
+        if (port_env == nullptr || std::strlen(port_env) == 0) {
+            return static_cast<uint16_t>(10006);
+        }
+        long value = std::strtol(port_env, nullptr, 10);
+        if (value < 0 || value > 65535) {
+            std::cerr << "[ROUTING] Invalid FLOWSIM_ECMP_SRC_PORT=" << port_env
+                      << ", expected [0,65535]" << std::endl;
+            std::abort();
+        }
+        return static_cast<uint16_t>(value);
+    }();
+    return src_port;
+}
+
+static bool flowsim_ecmp_flow_hash_enabled() {
+    static bool enabled = []() {
+        const char* value = std::getenv("FLOWSIM_ECMP_FLOW_HASH");
+        if (value == nullptr || std::strlen(value) == 0) {
+            value = std::getenv("AS_FLOWSIM_ECMP_FLOW_HASH");
+        }
+        if (value == nullptr || std::strlen(value) == 0) {
+            return false;
+        }
+        std::string normalized = normalize_env_value(value);
+        return normalized == "1" || normalized == "true" ||
+               normalized == "yes" || normalized == "on";
+    }();
+    return enabled;
+}
+
+static FlowSimRoutingPolicy flowsim_routing_policy() {
+    static FlowSimRoutingPolicy policy = []() {
+        const char* value = std::getenv("FLOWSIM_ROUTING_POLICY");
+        if (value == nullptr || std::strlen(value) == 0) {
+            value = std::getenv("AS_FLOWSIM_ROUTING_POLICY");
+        }
+
+        std::string normalized = normalize_env_value(value);
+        if (normalized.empty()) {
+            return flowsim_ecmp_flow_hash_enabled()
+                ? FlowSimRoutingPolicy::Candidate
+                : FlowSimRoutingPolicy::Legacy;
+        }
+        if (normalized == "legacy" || normalized == "fixed") {
+            return FlowSimRoutingPolicy::Legacy;
+        }
+        if (normalized == "candidate" || normalized == "multi_hash" ||
+            normalized == "multi-hash") {
+            return FlowSimRoutingPolicy::Candidate;
+        }
+        if (normalized == "ns3_per_hop" || normalized == "ns3-per-hop" ||
+            normalized == "per_hop" || normalized == "per-hop") {
+            return FlowSimRoutingPolicy::Ns3PerHop;
+        }
+
+        std::cerr << "[ROUTING] Unknown FLOWSIM_ROUTING_POLICY=" << normalized
+                  << ", expected legacy/candidate/ns3_per_hop" << std::endl;
+        std::abort();
+    }();
+    return policy;
+}
+
+static const char* flowsim_routing_policy_name() {
+    switch (flowsim_routing_policy()) {
+        case FlowSimRoutingPolicy::Legacy:
+            return "legacy";
+        case FlowSimRoutingPolicy::Candidate:
+            return "candidate";
+        case FlowSimRoutingPolicy::Ns3PerHop:
+            return "ns3_per_hop";
+    }
+    return "unknown";
+}
+
+static size_t flowsim_ecmp_path_count() {
+    static size_t count = []() {
+        const char* value = std::getenv("FLOWSIM_ECMP_PATH_COUNT");
+        if (value == nullptr || std::strlen(value) == 0) {
+            value = std::getenv("AS_FLOWSIM_ECMP_PATH_COUNT");
+        }
+        if (value == nullptr || std::strlen(value) == 0) {
+            return static_cast<size_t>(4);
+        }
+        long parsed = std::strtol(value, nullptr, 10);
+        if (parsed < 1 || parsed > 16) {
+            std::cerr << "[ROUTING] Invalid FLOWSIM_ECMP_PATH_COUNT=" << value
+                      << ", expected [1,16]" << std::endl;
+            std::abort();
+        }
+        return static_cast<size_t>(parsed);
+    }();
+    return count;
+}
+
+static uint64_t flowsim_mix64(uint64_t value) {
+    value += 0x9e3779b97f4a7c15ULL;
+    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31);
+}
+
+static uint16_t flowsim_ns3_src_port(uint64_t flow_hash) {
+    constexpr uint32_t base_port = 10000;
+    constexpr uint32_t port_count = 65536 - base_port;
+    return static_cast<uint16_t>(
+        base_port + (flowsim_mix64(flow_hash) % port_count));
+}
+
+static uint64_t flowsim_candidate_hash(int src_node, int dst_node, size_t index) {
+    uint64_t pair = (static_cast<uint64_t>(static_cast<uint32_t>(src_node)) << 32) |
+                    static_cast<uint32_t>(dst_node);
+    return flowsim_mix64(pair ^ (0x9e3779b97f4a7c15ULL * (index + 1)));
+}
+
+static uint32_t flowsim_ecmp_hash_seed(
+    int current_node,
+    uint32_t src_ip,
+    uint64_t flow_hash,
+    bool use_flow_hash) {
+    uint32_t seed = flowsim_ecmp_seed(current_node, src_ip);
+    if (!use_flow_hash) {
+        return seed;
+    }
+
+    // Mix the flow identity into the ECMP seed. The route remains stable for
+    // one flow, while different flow IDs can select different equal-cost hops.
+    uint32_t low = static_cast<uint32_t>(flow_hash);
+    uint32_t high = static_cast<uint32_t>(flow_hash >> 32);
+    seed ^= low + 0x9e3779b9U + (seed << 6) + (seed >> 2);
+    seed ^= high + 0x85ebca6bU + (seed << 6) + (seed >> 2);
+    seed ^= seed >> 16;
+    seed *= 0x7feb352dU;
+    seed ^= seed >> 15;
+    return seed;
+}
 
 RoutingFramework::RoutingFramework() : topology_() {
     ecmp_seed_ = 0;
@@ -18,6 +226,12 @@ RoutingFramework::RoutingFramework() : topology_() {
 
 bool RoutingFramework::ParseTopology(const std::string& topology_file) {
     flowsim_node_path_cache_.clear();
+    flowsim_candidate_path_cache_.clear();
+    flow_to_path_map_.clear();
+    next_hop_tables_.clear();
+    routing_tables_.clear();
+    pair_rtt_.clear();
+    pair_bandwidth_.clear();
     return topology_.ParseFile(topology_file);
 }
 
@@ -299,7 +513,7 @@ void RoutingFramework::BuildRoutingTablesFromNextHop() {
     }
 }
 
-std::vector<int> RoutingFramework::FindPath(int src, int dst) {
+std::vector<int> RoutingFramework::FindPath(int src, int dst) const {
     const auto& graph = topology_.GetGraph();
     int node_count = graph.size();
     
@@ -455,10 +669,8 @@ std::vector<std::pair<FlowKey, int>> RoutingFramework::PrecalculateFlowPathsWith
                 buf.u32[1] = dst_ip;
                 buf.u32[2] = src_port | ((uint32_t)dst_port << 16);
                 
-                // Use the same seed NS-3 uses (source IP) so that a
-                // table-generated path chooses exactly the same
-                // interface NS-3 would pick with its on-the-fly ECMP.
-                uint32_t hash = EcmpHash(buf.u8, 12, src_ip);
+                uint32_t hash =
+                    EcmpHash(buf.u8, 12, flowsim_ecmp_seed(current, src_ip));
                 int selected_interface = interfaces[ hash % interfaces.size() ];
                 
                 // Store mapping for this hop (host or switch)
@@ -485,7 +697,9 @@ std::vector<std::pair<FlowKey, int>> RoutingFramework::PrecalculateFlowPathsWith
 
 
 // FlowSim Integration Methods
-std::vector<int> RoutingFramework::GetFlowSimPath(const FlowKey& flow_key) const {
+std::vector<int> RoutingFramework::GetFlowSimPath(
+    const FlowKey& flow_key,
+    uint64_t flow_hash) const {
     // Find source and destination nodes
     int src_node = -1, dst_node = -1;
     int node_count = topology_.GetNodeCount();
@@ -508,15 +722,21 @@ std::vector<int> RoutingFramework::GetFlowSimPath(const FlowKey& flow_key) const
         return {src_node};
     }
     
-    // Use the routing framework to find the actual path
+    const FlowSimRoutingPolicy routing_policy = flowsim_routing_policy();
+    const bool use_flow_hash =
+        routing_policy != FlowSimRoutingPolicy::Legacy && flow_hash != UINT64_MAX;
+    const bool ns3_per_hop = routing_policy == FlowSimRoutingPolicy::Ns3PerHop;
+
+    // Use the routing framework to find the actual path. With flow hashing,
+    // bypass the single pre-calculated interface for this pair and choose
+    // from all equal-cost next hops using the flow-specific seed.
     // First, get the next hop interface for this flow
     auto it = flow_to_path_map_.find(flow_key);
-    if (it == flow_to_path_map_.end()) {
+    if (it == flow_to_path_map_.end() || use_flow_hash) {
         // No pre-calculated path, use routing tables
         auto next_hops = GetPrecalculatedNextHops(src_node, dst_node);
         if (next_hops.empty()) {
-            // Fallback: direct path
-            return {src_node, dst_node};
+            return FindPath(src_node, dst_node);
         }
         
         // Use ECMP hash to select next hop (same as NS3)
@@ -528,14 +748,20 @@ std::vector<int> RoutingFramework::GetFlowSimPath(const FlowKey& flow_key) const
         buf.u32[1] = flow_key.dst_ip;
         buf.u32[2] = flow_key.src_port | ((uint32_t)flow_key.dst_port << 16);
         
-        uint32_t hash = EcmpHash(buf.u8, 12, flow_key.src_ip);
+        uint32_t hash = EcmpHash(
+            buf.u8,
+            12,
+            ns3_per_hop
+                ? static_cast<uint32_t>(src_node)
+                : flowsim_ecmp_hash_seed(
+                      src_node, flow_key.src_ip, flow_hash, use_flow_hash));
         uint32_t path_idx = hash % next_hops.size();
         int selected_interface = next_hops[path_idx];
         
         // Get the next node from the selected interface
         int next_node = GetNextNodeFromInterface(src_node, selected_interface);
         if (next_node == -1) {
-            return {src_node, dst_node};
+            return FindPath(src_node, dst_node);
         }
         
         // Build the complete path
@@ -552,20 +778,23 @@ std::vector<int> RoutingFramework::GetFlowSimPath(const FlowKey& flow_key) const
             // Get next hop from current node to destination
             auto current_next_hops = GetPrecalculatedNextHops(current_node, dst_node);
             if (current_next_hops.empty()) {
-                // No path found, add destination and break
-                path.push_back(dst_node);
-                break;
+                return FindPath(src_node, dst_node);
             }
             
             // Use ECMP hash for consistency
-            uint32_t current_hash = EcmpHash(buf.u8, 12, flow_key.src_ip);
+            uint32_t current_hash = EcmpHash(
+                buf.u8,
+                12,
+                ns3_per_hop
+                    ? static_cast<uint32_t>(current_node)
+                    : flowsim_ecmp_hash_seed(
+                          current_node, flow_key.src_ip, flow_hash, use_flow_hash));
             uint32_t current_path_idx = current_hash % current_next_hops.size();
             int current_interface = current_next_hops[current_path_idx];
             
             int next_current_node = GetNextNodeFromInterface(current_node, current_interface);
             if (next_current_node == -1) {
-                path.push_back(dst_node);
-                break;
+                return FindPath(src_node, dst_node);
             }
             
             current_node = next_current_node;
@@ -573,16 +802,17 @@ std::vector<int> RoutingFramework::GetFlowSimPath(const FlowKey& flow_key) const
         
         if (current_node == dst_node) {
             path.push_back(dst_node);
+            return path;
         }
-        
-        return path;
+
+        return FindPath(src_node, dst_node);
     } else {
         // Use pre-calculated path
         int selected_interface = it->second;
         int next_node = GetNextNodeFromInterface(src_node, selected_interface);
         
         if (next_node == -1) {
-            return {src_node, dst_node};
+            return FindPath(src_node, dst_node);
         }
         
         // Build path similar to above but using the pre-calculated interface
@@ -596,8 +826,7 @@ std::vector<int> RoutingFramework::GetFlowSimPath(const FlowKey& flow_key) const
             
             auto current_next_hops = GetPrecalculatedNextHops(current_node, dst_node);
             if (current_next_hops.empty()) {
-                path.push_back(dst_node);
-                break;
+                return FindPath(src_node, dst_node);
             }
             
             // Use ECMP hash for consistency
@@ -609,14 +838,16 @@ std::vector<int> RoutingFramework::GetFlowSimPath(const FlowKey& flow_key) const
             buf.u32[1] = flow_key.dst_ip;
             buf.u32[2] = flow_key.src_port | ((uint32_t)flow_key.dst_port << 16);
             
-            uint32_t current_hash = EcmpHash(buf.u8, 12, flow_key.src_ip);
+            uint32_t current_hash = EcmpHash(
+                buf.u8,
+                12,
+                flowsim_ecmp_seed(current_node, flow_key.src_ip));
             uint32_t current_path_idx = current_hash % current_next_hops.size();
             int current_interface = current_next_hops[current_path_idx];
             
             int next_current_node = GetNextNodeFromInterface(current_node, current_interface);
             if (next_current_node == -1) {
-                path.push_back(dst_node);
-                break;
+                return FindPath(src_node, dst_node);
             }
             
             current_node = next_current_node;
@@ -624,21 +855,27 @@ std::vector<int> RoutingFramework::GetFlowSimPath(const FlowKey& flow_key) const
         
         if (current_node == dst_node) {
             path.push_back(dst_node);
+            return path;
         }
-        
-        return path;
+
+        return FindPath(src_node, dst_node);
     }
 }
 
-std::vector<int> RoutingFramework::GetFlowSimPathByNodeIds(int src_node, int dst_node) const {
+std::vector<int> RoutingFramework::GetFlowSimPathByNodeIds(
+    int src_node,
+    int dst_node,
+    uint64_t flow_hash) const {
     int node_count = topology_.GetNodeCount();
     if (src_node < 0 || src_node >= node_count || dst_node < 0 || dst_node >= node_count) {
         return {};
     }
 
-    uint64_t cache_key =
-        (static_cast<uint64_t>(static_cast<uint32_t>(src_node)) << 32) |
-        static_cast<uint32_t>(dst_node);
+    const FlowSimRoutingPolicy routing_policy = flowsim_routing_policy();
+    const bool use_flow_hash =
+        routing_policy != FlowSimRoutingPolicy::Legacy && flow_hash != UINT64_MAX;
+    const uint64_t cache_flow_hash = use_flow_hash ? flow_hash : UINT64_MAX;
+    const auto cache_key = std::make_tuple(src_node, dst_node, cache_flow_hash);
     auto cached = flowsim_node_path_cache_.find(cache_key);
     if (cached != flowsim_node_path_cache_.end()) {
         return cached->second;
@@ -656,12 +893,55 @@ std::vector<int> RoutingFramework::GetFlowSimPathByNodeIds(int src_node, int dst
     flow_key.dst_ip = topology_.NodeIdToIp(dst_node);
     
     flow_key.protocol = 17;        // UDP (fixed to match pre-calculation)
-    flow_key.src_port = 10006;     // Fixed ports used during NS3 path gen
+    flow_key.src_port =
+        routing_policy == FlowSimRoutingPolicy::Ns3PerHop && flow_hash != UINT64_MAX
+            ? flowsim_ns3_src_port(flow_hash)
+            : flowsim_ecmp_src_port();
     flow_key.dst_port = 100;
     
-    // Use the existing GetFlowSimPath function; cache the result because FlowSim
-    // sends many chunks for the same GPU pairs.
-    std::vector<int> path = GetFlowSimPath(flow_key);
+    // With flow hashing, construct the candidate set once per endpoint pair.
+    // Do not build the selected route before checking this cache: that would
+    // reintroduce the per-flow path construction cost this cache avoids.
+    std::vector<int> path;
+    if (routing_policy == FlowSimRoutingPolicy::Ns3PerHop && use_flow_hash) {
+        // Reproduce NS3-style forwarding semantics: at every hop hash the
+        // source/destination IP and port tuple with the current node as the
+        // seed and select from that node's complete equal-cost next-hop set.
+        path = GetFlowSimPath(flow_key, flow_hash);
+    } else if (routing_policy == FlowSimRoutingPolicy::Candidate && use_flow_hash) {
+        const auto candidate_key = std::make_pair(src_node, dst_node);
+        auto candidates = flowsim_candidate_path_cache_.find(candidate_key);
+        if (candidates == flowsim_candidate_path_cache_.end()) {
+            std::vector<std::vector<int>> candidate_paths;
+            candidate_paths.reserve(flowsim_ecmp_path_count());
+            for (size_t index = 0; index < flowsim_ecmp_path_count(); index++) {
+                std::vector<int> candidate = GetFlowSimPath(
+                    flow_key, flowsim_candidate_hash(src_node, dst_node, index));
+                if (candidate.size() < 2) {
+                    continue;
+                }
+                if (std::find(candidate_paths.begin(), candidate_paths.end(), candidate) ==
+                    candidate_paths.end()) {
+                    candidate_paths.push_back(std::move(candidate));
+                }
+            }
+            if (candidate_paths.empty()) {
+                candidate_paths.push_back(FindPath(src_node, dst_node));
+            }
+            candidates = flowsim_candidate_path_cache_.emplace(
+                candidate_key, std::move(candidate_paths)).first;
+        }
+
+        const auto& candidate_paths = candidates->second;
+        if (!candidate_paths.empty()) {
+            path = candidate_paths[
+                static_cast<size_t>(flowsim_mix64(flow_hash) % candidate_paths.size())];
+        }
+    } else {
+        // Legacy mode keeps the original one-route-per-(src,dst) behavior.
+        path = GetFlowSimPath(flow_key, flow_hash);
+    }
+
     flowsim_node_path_cache_[cache_key] = path;
     return path;
 }
@@ -684,6 +964,33 @@ bool RoutingFramework::PrecalculateFlowPathsForFlowSim(const std::string& topolo
     
     // Pre-calculate routing tables
     PrecalculateRoutingTables();
+
+    // Flow-hashed FlowSim routes select from the routing tables lazily and do
+    // not use the legacy one-interface-per-flow map. Skipping this exhaustive
+    // static pass avoids repeating millions of route records for every
+    // fault-injected topology while preserving the same next-hop tables.
+    const FlowSimRoutingPolicy routing_policy = flowsim_routing_policy();
+    std::cout << "[ROUTING] FlowSim routing_policy="
+              << flowsim_routing_policy_name();
+    if (routing_policy == FlowSimRoutingPolicy::Candidate) {
+        std::cout << " ecmp_seed=" << flowsim_ecmp_seed_mode_name()
+                  << " src_port=" << flowsim_ecmp_src_port()
+                  << " candidate_paths=" << flowsim_ecmp_path_count();
+    } else if (routing_policy == FlowSimRoutingPolicy::Ns3PerHop) {
+        std::cout << " ecmp_seed=node src_port=flow_derived";
+    } else {
+        std::cout << " ecmp_seed=" << flowsim_ecmp_seed_mode_name()
+                  << " src_port=" << flowsim_ecmp_src_port();
+    }
+    std::cout << std::endl;
+
+    if (routing_policy != FlowSimRoutingPolicy::Legacy) {
+        flow_to_path_map_.clear();
+        std::cout << "[ROUTING] FlowSim per-flow routing: skipped static path "
+                  << "precalculation; routes will be calculated lazily"
+                  << std::endl;
+        return true;
+    }
     
     // Generate flow paths using the existing method with proper parameters
     int node_count = topology_.GetNodeCount();
@@ -698,8 +1005,18 @@ bool RoutingFramework::PrecalculateFlowPathsForFlowSim(const std::string& topolo
         return topology_.GetNodeType(node_id);
     };
     
+    std::cout << "[ROUTING] FlowSim ECMP seed=" << flowsim_ecmp_seed_mode_name()
+              << " src_port=" << flowsim_ecmp_src_port()
+              << " flow_hash=" << (flowsim_ecmp_flow_hash_enabled() ? "on" : "off")
+              << " candidate_paths=" << flowsim_ecmp_path_count()
+              << std::endl;
+
     // Pre-calculate flow paths (same as NS3)
-    auto flow_paths = PrecalculateFlowPathsWithTracing(node_count, node_id_to_ip, get_node_type);
+    auto flow_paths = PrecalculateFlowPathsWithTracing(
+        node_count,
+        node_id_to_ip,
+        get_node_type,
+        flowsim_ecmp_src_port());
     
     // Store the results in flow_to_path_map_ (same as NS3)
     flow_to_path_map_.clear();

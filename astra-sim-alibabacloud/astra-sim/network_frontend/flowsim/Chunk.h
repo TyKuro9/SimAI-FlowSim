@@ -58,6 +58,15 @@ class Chunk {
   [[nodiscard]] const std::vector<Link*>& get_active_links() const noexcept;
   [[nodiscard]] bool is_rate_fixed(uint64_t epoch) const noexcept;
   void mark_rate_fixed(uint64_t epoch) noexcept;
+  void set_bottleneck(
+      uint64_t epoch,
+      const std::pair<DeviceId, DeviceId>& link_key,
+      double rate) noexcept;
+  [[nodiscard]] uint64_t get_bottleneck_epoch() const noexcept;
+  [[nodiscard]] const std::pair<DeviceId, DeviceId>& get_bottleneck_link_key() const noexcept;
+  [[nodiscard]] double get_bottleneck_rate() const noexcept;
+  void set_pxn_generated(bool pxn_generated) noexcept;
+  [[nodiscard]] bool is_pxn_generated() const noexcept;
   
 
 
@@ -74,6 +83,10 @@ class Chunk {
   EventId completion_event_id_;
   Topology* topology;
   uint64_t rate_fixed_epoch_;
+  uint64_t bottleneck_epoch_;
+  std::pair<DeviceId, DeviceId> bottleneck_link_key_;
+  double bottleneck_rate_;
+  bool pxn_generated_;
 };
 
 #endif // _CHUNK_

@@ -5,7 +5,13 @@
 #include <iostream>
 #include <cassert>
 
-std::tuple<int, int, std::vector<int>, std::vector<std::tuple<int, int, double, double, double>>> parse_fat_tree_topology_file(const std::string& topology_file) {
+std::tuple<
+    int,
+    int,
+    int,
+    std::vector<int>,
+    std::vector<std::tuple<int, int, double, double, double>>>
+parse_fat_tree_topology_file(const std::string& topology_file) {
     std::ifstream file(topology_file);
     if (!file.is_open()) {
         throw std::runtime_error("Failed to open topology file");
@@ -67,18 +73,22 @@ std::tuple<int, int, std::vector<int>, std::vector<std::tuple<int, int, double, 
     if (npus_count <= 0) {
         throw std::runtime_error("Invalid computed NPU count from topology header");
     }
-    int non_npu_nodes = nvswitch_num + switch_num;
-    return std::make_tuple(npus_count, non_npu_nodes, switch_node_ids, links);
+    return std::make_tuple(npus_count, nvswitch_num, switch_num, switch_node_ids, links);
 }
 
 std::shared_ptr<Topology> construct_fat_tree_topology(const std::string& topology_file) noexcept {
     //std::cerr << "Constructing Fat-Tree topology from file: " << topology_file << std::endl;
 
     // Parse the topology file
-    auto [npus_count, non_npu_nodes, switch_node_ids, links] = parse_fat_tree_topology_file(topology_file);
+    auto [npus_count, nvswitch_count, switch_count, switch_node_ids, links] =
+        parse_fat_tree_topology_file(topology_file);
 
     // Create an instance of FatTreeTopology
-    auto fat_tree_topology = std::make_shared<Topology>(npus_count + non_npu_nodes, npus_count);
+    auto fat_tree_topology = std::make_shared<Topology>(
+        npus_count + nvswitch_count + switch_count,
+        npus_count,
+        nvswitch_count,
+        switch_count);
     for (const auto& link : links) {
         int src = std::get<0>(link);
         int dest = std::get<1>(link);

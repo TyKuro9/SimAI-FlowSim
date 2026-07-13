@@ -6,6 +6,7 @@ LICENSE file in the root directory of this source tree.
 #ifndef _FLOWSIM_
 #define _FLOWSIM_
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 #include "EventQueue.h"
@@ -24,7 +25,15 @@ class FlowSim {
       void (*fun_ptr)(void* fun_arg),
       void* fun_arg);
 
-  static void Send(int src, int dst, uint64_t size, int tag, Callback callback, CallbackArg callbackArg);
+  static void Send(
+      int src,
+      int dst,
+      uint64_t size,
+      int tag,
+      Callback callback,
+      CallbackArg callbackArg,
+      bool pxn_generated = false,
+      uint64_t flow_hash = UINT64_MAX);
   static bool IsRoutingFrameworkLoaded();
   
   // Get routing framework for statistics access

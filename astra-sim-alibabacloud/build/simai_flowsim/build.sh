@@ -24,8 +24,8 @@ function setup {
 }
 
 function compile {
-    export CC=gcc-9
-    export CXX=g++-9
+    export CC="${CC:-gcc}"
+    export CXX="${CXX:-g++}"
     cd "${BUILD_DIR}" || exit
     # Configure with Release flags for maximum runtime performance
     cmake -DCMAKE_BUILD_TYPE=Release \

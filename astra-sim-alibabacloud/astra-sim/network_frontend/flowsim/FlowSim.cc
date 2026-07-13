@@ -63,7 +63,15 @@ double FlowSim::Now(){
     return event_queue->get_current_time();
 }
 
-void FlowSim::Send(int src, int dst, uint64_t size, int tag, Callback callback, CallbackArg callbackArg) {
+void FlowSim::Send(
+    int src,
+    int dst,
+    uint64_t size,
+    int tag,
+    Callback callback,
+    CallbackArg callbackArg,
+    bool pxn_generated,
+    uint64_t flow_hash) {
     FlowSimProfiler::ScopedTimer send_timer(FlowSimProfileStage::SendTotal);
     // Send latency is now handled at FlowsimNetwork.cc level for consistency with NS3
     
@@ -82,9 +90,34 @@ void FlowSim::Send(int src, int dst, uint64_t size, int tag, Callback callback, 
     std::vector<int> node_path;
     {
         FlowSimProfiler::ScopedTimer route_timer(FlowSimProfileStage::RouteLookup);
-        node_path = routing_framework_->GetFlowSimPathByNodeIds(src, dst);
+        node_path = routing_framework_->GetFlowSimPathByNodeIds(src, dst, flow_hash);
     }
-    if (node_path.empty()) return;
+    if (node_path.empty()) {
+        std::cerr << "[FLOWSIM FATAL] Empty route"
+                  << " send_src=" << src
+                  << " send_dst=" << dst
+                  << " size=" << size
+                  << " tag=" << tag
+                  << std::endl;
+        std::abort();
+    }
+    for (size_t i = 1; i < node_path.size(); i++) {
+        int hop_src = node_path[i - 1];
+        int hop_dst = node_path[i];
+        if (!topology->has_link(hop_src, hop_dst)) {
+            std::cerr << "[FLOWSIM FATAL] Missing link in route"
+                      << " send_src=" << src
+                      << " send_dst=" << dst
+                      << " missing=" << hop_src << "->" << hop_dst
+                      << " path=";
+            for (size_t j = 0; j < node_path.size(); j++) {
+                if (j) std::cerr << "->";
+                std::cerr << node_path[j];
+            }
+            std::cerr << std::endl;
+            std::abort();
+        }
+    }
     
     // Convert to device route
     Route route;
@@ -100,6 +133,7 @@ void FlowSim::Send(int src, int dst, uint64_t size, int tag, Callback callback, 
     if (route.size() >= 2) {
         // Create chunk
         auto chunk = std::make_unique<Chunk>(size, route, callback, callbackArg);
+        chunk->set_pxn_generated(pxn_generated);
         
         // Send immediately - latency handled at higher level
         topology->send_with_batching(std::move(chunk));

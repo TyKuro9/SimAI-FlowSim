@@ -30,6 +30,11 @@ class Topology {
  public:
   static void set_event_queue(std::shared_ptr<EventQueue> event_queue) noexcept;
   Topology(int device_count, int npus_count) noexcept;
+  Topology(
+      int device_count,
+      int npus_count,
+      int nvswitch_count,
+      int switch_count) noexcept;
   //[[nodiscard]] virtual Route route(uint32_t flow_id, DeviceId src, DeviceId dest) const noexcept = 0;
   
   // Original individual chunk send
@@ -45,11 +50,14 @@ class Topology {
   [[nodiscard]] std::vector<Bandwidth> get_bandwidth_per_dim() const noexcept;
   void connect(DeviceId src, DeviceId dest, Bandwidth bandwidth, Latency latency, bool bidirectional = true) noexcept;
   std::shared_ptr<Device> get_device(int index);
+  bool has_link(DeviceId src, DeviceId dest) const noexcept;
 
  protected:
   /// Topology-related member variables
   int npus_count;
   int devices_count;
+  int nvswitch_count;
+  int switch_count;
   int dims_count;
   std::vector<int> npus_count_per_dim;
   std::vector<Bandwidth> bandwidth_per_dim;
@@ -84,6 +92,12 @@ class Topology {
   double calculate_bottleneck_rate(const std::pair<DeviceId, DeviceId>& link, const std::set<Chunk*>& fixed_chunks);
   double calculate_path_latency(Chunk* chunk);
   void remove_chunk_from_links(Chunk* chunk);
+  const char* node_type_name(DeviceId node) const noexcept;
+  const char* link_category(DeviceId src, DeviceId dst) const noexcept;
+  double chunk_weight_on_link(
+      Chunk* chunk,
+      const std::pair<DeviceId, DeviceId>& link_key) const noexcept;
+  void write_bottleneck_trace(Chunk* chunk) noexcept;
   static void chunk_completion_callback(void* arg) noexcept;
   
   // Batched completion processing

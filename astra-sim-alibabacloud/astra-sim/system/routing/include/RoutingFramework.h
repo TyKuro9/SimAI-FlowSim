@@ -8,9 +8,11 @@ LICENSE file in the root directory of this source tree.
 
 #include "TopologyParser.h"
 #include "FlowKey.h"
+#include <cstdint>
 #include <vector>
 #include <unordered_map>
 #include <map>
+#include <tuple>
 
 namespace AstraSim {
 
@@ -61,7 +63,9 @@ public:
      * @param flow_key The flow key identifying the flow
      * @return List of node IDs representing the path from source to destination
      */
-    std::vector<int> GetFlowSimPath(const FlowKey& flow_key) const;
+    std::vector<int> GetFlowSimPath(
+        const FlowKey& flow_key,
+        uint64_t flow_hash = UINT64_MAX) const;
     
     /**
      * Get pre-calculated path for FlowSim using node IDs directly
@@ -69,7 +73,10 @@ public:
      * @param dst_node Destination node ID
      * @return List of node IDs representing the path from source to destination
      */
-    std::vector<int> GetFlowSimPathByNodeIds(int src_node, int dst_node) const;
+    std::vector<int> GetFlowSimPathByNodeIds(
+        int src_node,
+        int dst_node,
+        uint64_t flow_hash = UINT64_MAX) const;
     
     /**
      * Pre-calculate flow paths for FlowSim backend
@@ -99,7 +106,13 @@ public:
 private:
     TopologyParser topology_;
     std::unordered_map<FlowKey, uint32_t, FlowKeyHash> flow_to_path_map_;
-    mutable std::unordered_map<uint64_t, std::vector<int>> flowsim_node_path_cache_;
+    // The legacy cache is keyed only by (src,dst). Flow-hashed routes also
+    // include a flow identity so different flows can select different ECMP
+    // paths without changing the route of an active flow.
+    mutable std::map<std::tuple<int, int, uint64_t>, std::vector<int>>
+        flowsim_node_path_cache_;
+    mutable std::map<std::pair<int, int>, std::vector<std::vector<int>>>
+        flowsim_candidate_path_cache_;
     std::map<int, std::map<int, std::vector<int>>> next_hop_tables_;
     std::map<int, std::unordered_map<uint32_t, std::vector<int>>> routing_tables_;
     uint32_t ecmp_seed_;
@@ -112,7 +125,7 @@ private:
     void BuildRoutingTablesFromNextHop();
     void ComputePairRttAndBandwidth();
     int GetInterfaceIndex(int from_node, int to_node) const;
-    std::vector<int> FindPath(int src, int dst);
+    std::vector<int> FindPath(int src, int dst) const;
     
     // Get next node from interface index (used by NS3)
     int GetNextNodeFromInterface(int from_node, int interface) const;

@@ -15,15 +15,16 @@ LICENSE file in the root directory of this source tree.
 namespace AstraSim {
 
 bool TopologyParser::ParseFile(const std::string& filename) {
+    node_count_ = 0;
+    node_types_.clear();
+    graph_.clear();
+    link_info_.clear();
+    interface_map_.clear();
+    server_addresses_.clear();
+
     std::ifstream file(filename);
     if (!file.is_open()) {
         std::cerr << "Error: Cannot open topology file: " << filename << std::endl;
-        node_count_ = 0;
-        node_types_.clear();
-        graph_.clear();
-        link_info_.clear();
-        interface_map_.clear();
-        server_addresses_.clear();
         return false;
     }
     
@@ -33,12 +34,6 @@ bool TopologyParser::ParseFile(const std::string& filename) {
     
     if (node_num <= 0 || nvswitch_num < 0 || switch_num < 0 || link_num < 0) {
         std::cerr << "Error: Invalid topology file format" << std::endl;
-        node_count_ = 0;
-        node_types_.clear();
-        graph_.clear();
-        link_info_.clear();
-        interface_map_.clear();
-        server_addresses_.clear();
         return false;
     }
     

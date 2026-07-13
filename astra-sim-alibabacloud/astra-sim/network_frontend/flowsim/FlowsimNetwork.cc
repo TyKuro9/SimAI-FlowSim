@@ -24,6 +24,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <algorithm>
+#include <cctype>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
 // Global variable definitions needed for receiver-side event handling (like NS3)
 std::map<std::pair<std::pair<int, int>,int>, AstraSim::ncclFlowTag> receiver_pending_queue;
@@ -68,6 +74,7 @@ static FILE* fct_output_file = nullptr;
 
 
 extern int local_rank;
+extern uint32_t gpus_per_server;
 
 // FlowSim callback data structure 
 struct FlowSimCallbackData {
@@ -82,6 +89,63 @@ struct FlowSimCallbackData {
     void (*msg_handler)(void* fun_arg) = nullptr;
     void* fun_arg = nullptr;
 };
+
+struct FlowSimPxnChainData {
+    FlowSimCallbackData* original_data;
+    std::vector<std::pair<int, int>> legs;
+    size_t next_leg;
+};
+
+struct FlowSimPxnOverlapData {
+    FlowSimCallbackData* original_data;
+    size_t remaining_legs;
+};
+
+struct FlowSimPxnPipelineData {
+    FlowSimCallbackData* original_data;
+    std::vector<std::pair<int, int>> legs;
+    size_t next_leg;
+    size_t remaining_legs;
+};
+
+struct FlowSimPxnPlan {
+    bool use_pxn = false;
+    std::vector<std::pair<int, int>> legs;
+};
+
+enum class FlowSimPxnPolicy {
+    Off,
+    Force,
+    Fallback,
+    Aggregate,
+};
+
+enum class FlowSimPxnTiming {
+    Serial,
+    Overlap,
+    LocalPipeline,
+};
+
+static uint64_t g_pxn_split_count = 0;
+static uint64_t g_pxn_direct_cross_rail_count = 0;
+
+static uint64_t flowsim_route_hash(const AstraSim::ncclFlowTag& flow_tag) {
+    // Keep all fields that distinguish concurrent NCCL flows in the route
+    // identity. The hash is stable for the lifetime of one flow, so packets
+    // from that flow do not reorder across ECMP paths.
+    uint64_t value = static_cast<uint32_t>(flow_tag.current_flow_id);
+    value = (value << 32) ^ static_cast<uint32_t>(flow_tag.child_flow_id);
+    value ^= static_cast<uint64_t>(static_cast<uint32_t>(flow_tag.channel_id))
+             * 0x9e3779b97f4a7c15ULL;
+    value ^= static_cast<uint64_t>(static_cast<uint32_t>(flow_tag.tag_id))
+             * 0x94d049bb133111ebULL;
+
+    // splitmix64 finalizer: deterministic and inexpensive for the simulator.
+    value += 0x9e3779b97f4a7c15ULL;
+    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31);
+}
 
 // DEPENDENCY CHECKING WITH SAFETY CHECKS AND CORRUPTION DETECTION
 bool is_sending_finished(int src, int dst, AstraSim::ncclFlowTag flowTag) {
@@ -189,6 +253,293 @@ static void write_fct_line(
 // Forward declarations of static callbacks
 static void flowsim_completion_callback(void* arg);
 static void flowsim_receiver_callback(void* arg);
+static void flowsim_pxn_overlap_leg_completion_callback(void* arg);
+static void flowsim_pxn_send_overlap(
+    FlowSimCallbackData* original,
+    const std::vector<std::pair<int, int>>& legs);
+static void flowsim_pxn_pipeline_leg_completion_callback(void* arg);
+static void flowsim_pxn_pipeline_launch_next(void* arg);
+static void flowsim_pxn_send_pipeline(
+    FlowSimCallbackData* original,
+    const std::vector<std::pair<int, int>>& legs);
+static void flowsim_pxn_local_completion_callback(void* arg);
+static void flowsim_pxn_send_next(void* arg);
+
+static uint64_t flowsim_send_latency_ns() {
+    int send_lat = 0;
+    const char* send_lat_env = std::getenv("AS_SEND_LAT");
+    if (send_lat_env) {
+        try {
+            send_lat = std::stoi(send_lat_env);
+        } catch (const std::invalid_argument& e) {
+            std::cerr << "[FLOWSIM] AS_SEND_LAT parse error" << std::endl;
+        }
+    }
+    return static_cast<uint64_t>(send_lat) * 1000;
+}
+
+static uint64_t flowsim_pxn_pipeline_delay_ns() {
+    const char* delay_env = std::getenv("FLOWSIM_PXN_LOCAL_PIPELINE_DELAY_NS");
+    if (delay_env == nullptr || std::strlen(delay_env) == 0) {
+        delay_env = std::getenv("AS_PXN_LOCAL_PIPELINE_DELAY_NS");
+    }
+    if (delay_env == nullptr || std::strlen(delay_env) == 0) {
+        return flowsim_send_latency_ns();
+    }
+
+    try {
+        return std::stoull(delay_env);
+    } catch (const std::exception&) {
+        std::cerr << "[FLOWSIM] FLOWSIM_PXN_LOCAL_PIPELINE_DELAY_NS parse error" << std::endl;
+        std::abort();
+    }
+}
+
+static std::string flowsim_normalize_env_value(const char* value) {
+    std::string normalized = value ? value : "";
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return normalized;
+}
+
+static FlowSimPxnPolicy flowsim_pxn_policy() {
+    static FlowSimPxnPolicy policy = []() {
+        std::string policy_env = flowsim_normalize_env_value(std::getenv("AS_PXN_POLICY"));
+        if (!policy_env.empty()) {
+            if (policy_env == "off" || policy_env == "0" ||
+                policy_env == "disable" || policy_env == "disabled" ||
+                policy_env == "none") {
+                return FlowSimPxnPolicy::Off;
+            }
+            if (policy_env == "force" || policy_env == "on" ||
+                policy_env == "1" || policy_env == "enable" ||
+                policy_env == "enabled") {
+                return FlowSimPxnPolicy::Force;
+            }
+            if (policy_env == "fallback") {
+                return FlowSimPxnPolicy::Fallback;
+            }
+            if (policy_env == "aggregate") {
+                return FlowSimPxnPolicy::Aggregate;
+            }
+            std::cerr << "[FLOWSIM] Unknown AS_PXN_POLICY=" << policy_env
+                      << ", expected off/force/fallback/aggregate" << std::endl;
+            std::abort();
+        }
+
+        const char* enable_env = std::getenv("AS_PXN_ENABLE");
+        if (enable_env && std::strcmp(enable_env, "1") == 0) {
+            return FlowSimPxnPolicy::Force;
+        }
+        return FlowSimPxnPolicy::Off;
+    }();
+    return policy;
+}
+
+static FlowSimPxnTiming flowsim_pxn_timing() {
+    static FlowSimPxnTiming timing = []() {
+        const char* timing_env = std::getenv("FLOWSIM_PXN_TIMING");
+        if (timing_env == nullptr || std::strlen(timing_env) == 0) {
+            timing_env = std::getenv("AS_PXN_TIMING");
+        }
+
+        std::string timing_value = flowsim_normalize_env_value(timing_env);
+        if (timing_value.empty() || timing_value == "serial" ||
+            timing_value == "store_and_forward" ||
+            timing_value == "store-forward") {
+            return FlowSimPxnTiming::Serial;
+        }
+        if (timing_value == "overlap" || timing_value == "pipeline" ||
+            timing_value == "pipelined" || timing_value == "parallel") {
+            return FlowSimPxnTiming::Overlap;
+        }
+        if (timing_value == "local_pipeline" ||
+            timing_value == "local-pipeline" ||
+            timing_value == "localpipeline" ||
+            timing_value == "staggered" ||
+            timing_value == "staggered_pipeline" ||
+            timing_value == "staggered-pipeline") {
+            return FlowSimPxnTiming::LocalPipeline;
+        }
+
+        std::cerr << "[FLOWSIM] Unknown PXN timing=" << timing_value
+                  << ", expected serial/overlap/local_pipeline" << std::endl;
+        std::abort();
+    }();
+    return timing;
+}
+
+static bool flowsim_needs_pxn(int src, int dst) {
+    return gpus_per_server > 0 &&
+           src / static_cast<int>(gpus_per_server) != dst / static_cast<int>(gpus_per_server) &&
+           src % static_cast<int>(gpus_per_server) != dst % static_cast<int>(gpus_per_server);
+}
+
+static bool flowsim_has_route(int src, int dst) {
+    if (src == dst) {
+        return true;
+    }
+
+    const AstraSim::RoutingFramework* routing = FlowSim::GetRoutingFramework();
+    if (routing == nullptr) {
+        return false;
+    }
+
+    try {
+        return routing->GetPairBandwidth(src, dst) > 0;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+static bool flowsim_has_direct_route(int src, int dst) {
+    return flowsim_has_route(src, dst);
+}
+
+static bool flowsim_should_use_pxn(int src, int dst) {
+    if (!flowsim_needs_pxn(src, dst)) {
+        return false;
+    }
+
+    switch (flowsim_pxn_policy()) {
+        case FlowSimPxnPolicy::Off:
+            return false;
+        case FlowSimPxnPolicy::Force:
+        case FlowSimPxnPolicy::Aggregate:
+            return true;
+        case FlowSimPxnPolicy::Fallback:
+            return !flowsim_has_direct_route(src, dst);
+    }
+    return false;
+}
+
+static const char* flowsim_pxn_policy_name(FlowSimPxnPolicy policy) {
+    switch (policy) {
+        case FlowSimPxnPolicy::Off:
+            return "off";
+        case FlowSimPxnPolicy::Force:
+            return "force";
+        case FlowSimPxnPolicy::Fallback:
+            return "fallback";
+        case FlowSimPxnPolicy::Aggregate:
+            return "aggregate";
+    }
+    return "unknown";
+}
+
+static const char* flowsim_pxn_timing_name(FlowSimPxnTiming timing) {
+    switch (timing) {
+        case FlowSimPxnTiming::Serial:
+            return "serial";
+        case FlowSimPxnTiming::Overlap:
+            return "overlap";
+        case FlowSimPxnTiming::LocalPipeline:
+            return "local_pipeline";
+    }
+    return "unknown";
+}
+
+static int flowsim_pxn_proxy(int src, int dst) {
+    int gpus = static_cast<int>(gpus_per_server);
+    return (src / gpus) * gpus + (dst % gpus);
+}
+
+static std::vector<int> flowsim_local_gpu_candidates(int gpu) {
+    std::vector<int> candidates;
+    int gpus = static_cast<int>(gpus_per_server);
+    if (gpus <= 0) {
+        candidates.push_back(gpu);
+        return candidates;
+    }
+
+    int base = (gpu / gpus) * gpus;
+    candidates.push_back(gpu);
+    for (int offset = 0; offset < gpus; ++offset) {
+        int candidate = base + offset;
+        if (candidate != gpu) {
+            candidates.push_back(candidate);
+        }
+    }
+    return candidates;
+}
+
+static FlowSimPxnPlan flowsim_make_plan_from_proxies(
+    int src,
+    int dst,
+    int src_proxy,
+    int dst_proxy) {
+    FlowSimPxnPlan plan;
+
+    if (!flowsim_has_route(src, src_proxy) ||
+        !flowsim_has_route(src_proxy, dst_proxy) ||
+        !flowsim_has_route(dst_proxy, dst)) {
+        return plan;
+    }
+
+    if (src != src_proxy) {
+        plan.legs.emplace_back(src, src_proxy);
+    }
+    if (src_proxy != dst_proxy) {
+        plan.legs.emplace_back(src_proxy, dst_proxy);
+    }
+    if (dst_proxy != dst) {
+        plan.legs.emplace_back(dst_proxy, dst);
+    }
+
+    plan.use_pxn = !plan.legs.empty();
+    return plan;
+}
+
+static FlowSimPxnPlan flowsim_find_generic_pxn_plan(int src, int dst) {
+    FlowSimPxnPlan plan;
+    std::vector<int> src_candidates = flowsim_local_gpu_candidates(src);
+    std::vector<int> dst_candidates = flowsim_local_gpu_candidates(dst);
+
+    for (int src_proxy : src_candidates) {
+        for (int dst_proxy : dst_candidates) {
+            if (src_proxy == src && dst_proxy == dst) {
+                continue;
+            }
+            plan = flowsim_make_plan_from_proxies(src, dst, src_proxy, dst_proxy);
+            if (plan.use_pxn) {
+                return plan;
+            }
+        }
+    }
+
+    return plan;
+}
+
+static FlowSimPxnPlan flowsim_build_pxn_plan(int src, int dst) {
+    FlowSimPxnPlan plan;
+    bool direct_available = flowsim_has_direct_route(src, dst);
+    bool cross_rail = flowsim_needs_pxn(src, dst);
+    FlowSimPxnPolicy policy = flowsim_pxn_policy();
+
+    if (policy == FlowSimPxnPolicy::Off) {
+        return plan;
+    }
+
+    if (policy == FlowSimPxnPolicy::Fallback && direct_available) {
+        return plan;
+    }
+
+    if ((policy == FlowSimPxnPolicy::Force ||
+         policy == FlowSimPxnPolicy::Aggregate) &&
+        cross_rail) {
+        int src_proxy = flowsim_pxn_proxy(src, dst);
+        plan = flowsim_make_plan_from_proxies(src, dst, src_proxy, dst);
+        if (plan.use_pxn) {
+            return plan;
+        }
+    }
+
+    if (!direct_available) {
+        return flowsim_find_generic_pxn_plan(src, dst);
+    }
+
+    return plan;
+}
 
 FlowSimNetWork::FlowSimNetWork(int _local_rank, const std::string& result_dir) : AstraNetworkAPI(_local_rank) {
     this->npu_offset = 0;
@@ -213,6 +564,11 @@ int FlowSimNetWork::sim_finish() {
         }
     }
     std::cout << "[FCT SUMMARY] lines=" << g_fct_lines_written << std::endl;
+    std::cout << "[PXN SUMMARY] policy=" << flowsim_pxn_policy_name(flowsim_pxn_policy())
+              << " timing=" << flowsim_pxn_timing_name(flowsim_pxn_timing())
+              << " split=" << g_pxn_split_count
+              << " direct_cross_rail=" << g_pxn_direct_cross_rail_count
+              << std::endl;
     if (fct_output_file != nullptr) {
         std::fflush(fct_output_file);
     }
@@ -282,17 +638,8 @@ int FlowSimNetWork::sim_send(
     waiting_to_sent_callback[dep_key]++;
     waiting_to_notify_receiver[dep_key]++;
 
-    // Apply send latency delay like NS3 does
-    int send_lat = 0;  // Default 6μs like NS3
-    const char* send_lat_env = std::getenv("AS_SEND_LAT");
-    if (send_lat_env) {
-        try {
-            send_lat = std::stoi(send_lat_env);
-        } catch (const std::invalid_argument& e) {
-            std::cerr << "[FLOWSIM] AS_SEND_LAT parse error" << std::endl;
-        }
-    }
-    send_lat *= 1000;  // Convert μs to ns, exactly like NS3
+    // Apply send latency delay like NS3 does when AS_SEND_LAT is set.
+    uint64_t send_lat = flowsim_send_latency_ns();
 
     // CRITICAL FIX: Match NS3's exact logging timing
     // NS3 logs SEND time BEFORE applying send_lat delay, then schedules the actual flow
@@ -312,7 +659,41 @@ int FlowSimNetWork::sim_send(
         auto flow_key = std::make_tuple(data->flowTag.tag_id, data->flowTag.current_flow_id, data->src, data->dst);
         flow_start_times[flow_key] = actual_start;  // Update with actual start time
         
-        FlowSim::Send(data->src, data->dst, data->count, data->flowTag.tag_id, flowsim_completion_callback, data);
+        bool cross_rail = flowsim_needs_pxn(data->src, data->dst);
+        FlowSimPxnPlan pxn_plan = flowsim_build_pxn_plan(data->src, data->dst);
+        bool use_pxn = pxn_plan.use_pxn;
+        if (cross_rail) {
+            if (use_pxn) {
+                g_pxn_split_count++;
+            } else {
+                g_pxn_direct_cross_rail_count++;
+            }
+        }
+
+        if (use_pxn) {
+            switch (flowsim_pxn_timing()) {
+                case FlowSimPxnTiming::Overlap:
+                    flowsim_pxn_send_overlap(data, pxn_plan.legs);
+                    break;
+                case FlowSimPxnTiming::LocalPipeline:
+                    flowsim_pxn_send_pipeline(data, pxn_plan.legs);
+                    break;
+                case FlowSimPxnTiming::Serial:
+                    FlowSimPxnChainData* chain = new FlowSimPxnChainData{data, pxn_plan.legs, 0};
+                    flowsim_pxn_send_next(chain);
+                    break;
+            }
+        } else {
+            FlowSim::Send(
+                data->src,
+                data->dst,
+                data->count,
+                data->flowTag.tag_id,
+                flowsim_completion_callback,
+                data,
+                false,
+                flowsim_route_hash(data->flowTag));
+        }
     }, completion_data);
     
     return 0;
@@ -349,6 +730,133 @@ static void flowsim_completion_callback(void* arg) {
     // 3. No NI-level batch queue: gating is solely via dependency counters (NS3-style)
     
     delete data;
+}
+
+static void flowsim_pxn_send_next(void* arg) {
+    FlowSimPxnChainData* chain = static_cast<FlowSimPxnChainData*>(arg);
+    FlowSimCallbackData* original = chain->original_data;
+    if (chain->next_leg >= chain->legs.size()) {
+        delete chain;
+        flowsim_completion_callback(original);
+        return;
+    }
+
+    std::pair<int, int> leg = chain->legs[chain->next_leg++];
+    bool is_last_leg = chain->next_leg == chain->legs.size();
+
+    FlowSim::Send(
+        leg.first,
+        leg.second,
+        original->count,
+        original->flowTag.tag_id,
+        is_last_leg ? flowsim_completion_callback : flowsim_pxn_local_completion_callback,
+        is_last_leg ? static_cast<void*>(original) : static_cast<void*>(chain),
+        true,
+        flowsim_route_hash(original->flowTag));
+
+    if (is_last_leg) {
+        delete chain;
+    }
+}
+
+static void flowsim_pxn_local_completion_callback(void* arg) {
+    uint64_t send_lat = flowsim_send_latency_ns();
+    if (send_lat > 0) {
+        FlowSim::Schedule(send_lat, flowsim_pxn_send_next, arg);
+    } else {
+        flowsim_pxn_send_next(arg);
+    }
+}
+
+static void flowsim_pxn_send_overlap(
+    FlowSimCallbackData* original,
+    const std::vector<std::pair<int, int>>& legs) {
+    if (legs.empty()) {
+        flowsim_completion_callback(original);
+        return;
+    }
+
+    FlowSimPxnOverlapData* overlap =
+        new FlowSimPxnOverlapData{original, legs.size()};
+    for (const auto& leg : legs) {
+        FlowSim::Send(
+            leg.first,
+            leg.second,
+            original->count,
+            original->flowTag.tag_id,
+            flowsim_pxn_overlap_leg_completion_callback,
+            overlap,
+            true,
+            flowsim_route_hash(original->flowTag));
+    }
+}
+
+static void flowsim_pxn_overlap_leg_completion_callback(void* arg) {
+    FlowSimPxnOverlapData* overlap = static_cast<FlowSimPxnOverlapData*>(arg);
+    if (overlap->remaining_legs == 0) {
+        return;
+    }
+
+    overlap->remaining_legs--;
+    if (overlap->remaining_legs == 0) {
+        FlowSimCallbackData* original = overlap->original_data;
+        delete overlap;
+        flowsim_completion_callback(original);
+    }
+}
+
+static void flowsim_pxn_send_pipeline(
+    FlowSimCallbackData* original,
+    const std::vector<std::pair<int, int>>& legs) {
+    if (legs.empty()) {
+        flowsim_completion_callback(original);
+        return;
+    }
+
+    FlowSimPxnPipelineData* pipeline =
+        new FlowSimPxnPipelineData{original, legs, 0, legs.size()};
+    flowsim_pxn_pipeline_launch_next(pipeline);
+}
+
+static void flowsim_pxn_pipeline_launch_next(void* arg) {
+    FlowSimPxnPipelineData* pipeline = static_cast<FlowSimPxnPipelineData*>(arg);
+    if (pipeline->next_leg >= pipeline->legs.size()) {
+        return;
+    }
+
+    std::pair<int, int> leg = pipeline->legs[pipeline->next_leg++];
+    FlowSim::Send(
+        leg.first,
+        leg.second,
+        pipeline->original_data->count,
+        pipeline->original_data->flowTag.tag_id,
+        flowsim_pxn_pipeline_leg_completion_callback,
+        pipeline,
+        true,
+        flowsim_route_hash(pipeline->original_data->flowTag));
+
+    if (pipeline->next_leg < pipeline->legs.size()) {
+        uint64_t delay = flowsim_pxn_pipeline_delay_ns();
+        if (delay > 0) {
+            FlowSim::Schedule(delay, flowsim_pxn_pipeline_launch_next, pipeline);
+        } else {
+            flowsim_pxn_pipeline_launch_next(pipeline);
+        }
+    }
+}
+
+static void flowsim_pxn_pipeline_leg_completion_callback(void* arg) {
+    FlowSimPxnPipelineData* pipeline = static_cast<FlowSimPxnPipelineData*>(arg);
+    if (pipeline->remaining_legs == 0) {
+        return;
+    }
+
+    pipeline->remaining_legs--;
+    if (pipeline->remaining_legs == 0) {
+        FlowSimCallbackData* original = pipeline->original_data;
+        delete pipeline;
+        flowsim_completion_callback(original);
+    }
 }
 
 // Static callback function for FlowSim receiver events

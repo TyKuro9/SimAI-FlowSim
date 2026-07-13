@@ -212,10 +212,13 @@ int main(int argc,char *argv[]) {
   std::map<int, int> node2nvswitch; // gpu_id -> nvswitch_id
   try {
     int npus_cnt = 0;
+    int parsed_nvswitch_num = 0;
+    int parsed_switch_num = 0;
     std::vector<int> nv_ids;
     std::vector<std::tuple<int, int, double, double, double>> dummy_links;
-    std::tie(npus_cnt, nvswitch_num, nv_ids, dummy_links) =
+    std::tie(npus_cnt, parsed_nvswitch_num, parsed_switch_num, nv_ids, dummy_links) =
         parse_fat_tree_topology_file(user_param.network_topo);
+    nvswitch_num = parsed_nvswitch_num;
 
     // Basic deterministic mapping: group GPUs by gpus_per_server and assign to NVSwitch
     // gpus_per_server is now a global variable initialized to 8
