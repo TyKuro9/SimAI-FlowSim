@@ -449,7 +449,8 @@ void Topology::update_link_states() {
         for (Chunk* chunk : bottleneck_link_ptr->active_chunks) {
             if (!chunk->is_rate_fixed(epoch)) {
                 chunk->mark_rate_fixed(epoch);
-                chunk->set_rate(min_fair_rate);
+                chunk->set_rate(
+                    min_fair_rate * chunk->get_traffic_fraction());
                 chunk->set_bottleneck(epoch, bottleneck_link, min_fair_rate);
                 newly_fixed_chunks.push_back(chunk);
                 fixed_chunks_count++;
@@ -647,9 +648,15 @@ const char* Topology::link_category(DeviceId src, DeviceId dst) const noexcept {
 double Topology::chunk_weight_on_link(
     Chunk* chunk,
     const std::pair<DeviceId, DeviceId>& link_key) const noexcept {
-    if (chunk == nullptr ||
-        std::strcmp(link_category(link_key.first, link_key.second), "switch_switch") != 0) {
+    if (chunk == nullptr) {
         return 1.0;
+    }
+
+    const double traffic_fraction = chunk->get_traffic_fraction();
+    if (std::strcmp(
+            link_category(link_key.first, link_key.second),
+            "switch_switch") != 0) {
+        return traffic_fraction;
     }
 
     double cross_rail_weight = fs_cross_rail_switch_switch_weight();
@@ -659,37 +666,39 @@ double Topology::chunk_weight_on_link(
          direct_cross_rail_weight == 1.0 &&
          pxn_same_rail_weight == 1.0) ||
         nvswitch_count <= 0) {
-        return 1.0;
+        return traffic_fraction;
     }
 
     int gpus_per_server = npus_count / nvswitch_count;
     if (gpus_per_server <= 0) {
-        return 1.0;
+        return traffic_fraction;
     }
 
     const auto& route = chunk->get_route();
     if (route.empty()) {
-        return 1.0;
+        return traffic_fraction;
     }
 
     size_t path_hops = route.size() > 0 ? route.size() - 1 : 0;
     int src = route.front()->get_id();
     int dst = route.back()->get_id();
     if (src < 0 || dst < 0 || src >= npus_count || dst >= npus_count) {
-        return 1.0;
+        return traffic_fraction;
     }
     bool cross_server = src / gpus_per_server != dst / gpus_per_server;
     bool same_rail = src % gpus_per_server == dst % gpus_per_server;
     if (chunk->is_pxn_generated() && cross_server && same_rail) {
-        return fs_pxn_same_rail_switch_switch_weight_for_hops(path_hops);
+        return traffic_fraction *
+               fs_pxn_same_rail_switch_switch_weight_for_hops(path_hops);
     }
     if (!cross_server) {
-        return 1.0;
+        return traffic_fraction;
     }
     if (same_rail) {
-        return 1.0;
+        return traffic_fraction;
     }
-    return fs_direct_cross_rail_switch_switch_weight_for_hops(path_hops);
+    return traffic_fraction *
+           fs_direct_cross_rail_switch_switch_weight_for_hops(path_hops);
 }
 
 void Topology::write_bottleneck_trace(Chunk* chunk) noexcept {

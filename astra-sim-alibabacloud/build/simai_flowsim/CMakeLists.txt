@@ -15,8 +15,10 @@ endif()
 # Setup project
 project (AstraSim_FlowSim)
 
+include(CTest)
+
 # Compile AstraSim library
 add_subdirectory("${PROJECT_SOURCE_DIR}/../../" AstraSim)
 
 # Compile FlowSim binary
-add_subdirectory ("${PROJECT_SOURCE_DIR}/../../astra-sim/network_frontend/flowsim" simai_flowsim) 
+add_subdirectory ("${PROJECT_SOURCE_DIR}/../../astra-sim/network_frontend/flowsim" simai_flowsim)

@@ -5,6 +5,7 @@ LICENSE file in the root directory of this source tree.
 
 #include <unistd.h>
 #include "FlowSim.h"
+#include <algorithm>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -16,6 +17,33 @@ using namespace std;
 std::shared_ptr<EventQueue> FlowSim::event_queue = nullptr;
 std::shared_ptr<Topology> FlowSim::topology = nullptr;
 std::unique_ptr<AstraSim::RoutingFramework> FlowSim::routing_framework_ = nullptr;
+
+namespace {
+
+struct FlowSimMultipathCompletion {
+    size_t remaining_paths;
+    Callback callback;
+    CallbackArg callback_arg;
+};
+
+void flowsim_multipath_completion_callback(void* arg) {
+    FlowSimMultipathCompletion* completion =
+        static_cast<FlowSimMultipathCompletion*>(arg);
+    if (completion == nullptr || completion->remaining_paths == 0) {
+        return;
+    }
+    completion->remaining_paths--;
+    if (completion->remaining_paths == 0) {
+        Callback callback = completion->callback;
+        CallbackArg callback_arg = completion->callback_arg;
+        delete completion;
+        if (callback != nullptr) {
+            callback(callback_arg);
+        }
+    }
+}
+
+} // namespace
 
 void FlowSim::Init(std::shared_ptr<EventQueue> event_queue, std::shared_ptr<Topology> topo) {
     FlowSim::event_queue = event_queue;
@@ -86,13 +114,13 @@ void FlowSim::Send(
         }
     }
     
-    // Get pre-calculated path from routing framework
-    std::vector<int> node_path;
+    // Get one path for ECMP or multiple equal-cost paths for spray.
+    std::vector<std::vector<int>> node_paths;
     {
         FlowSimProfiler::ScopedTimer route_timer(FlowSimProfileStage::RouteLookup);
-        node_path = routing_framework_->GetFlowSimPathByNodeIds(src, dst, flow_hash);
+        node_paths = routing_framework_->GetFlowSimPathsByNodeIds(src, dst, flow_hash);
     }
-    if (node_path.empty()) {
+    if (node_paths.empty()) {
         std::cerr << "[FLOWSIM FATAL] Empty route"
                   << " send_src=" << src
                   << " send_dst=" << dst
@@ -101,41 +129,83 @@ void FlowSim::Send(
                   << std::endl;
         std::abort();
     }
-    for (size_t i = 1; i < node_path.size(); i++) {
-        int hop_src = node_path[i - 1];
-        int hop_dst = node_path[i];
-        if (!topology->has_link(hop_src, hop_dst)) {
-            std::cerr << "[FLOWSIM FATAL] Missing link in route"
+
+    size_t active_path_count = node_paths.size();
+    if (size > 0) {
+        active_path_count = std::min(active_path_count, static_cast<size_t>(size));
+        node_paths.resize(active_path_count);
+    }
+
+    for (const auto& node_path : node_paths) {
+        if (node_path.size() < 2) {
+            std::cerr << "[FLOWSIM FATAL] Route has fewer than two nodes"
                       << " send_src=" << src
                       << " send_dst=" << dst
-                      << " missing=" << hop_src << "->" << hop_dst
-                      << " path=";
-            for (size_t j = 0; j < node_path.size(); j++) {
-                if (j) std::cerr << "->";
-                std::cerr << node_path[j];
-            }
-            std::cerr << std::endl;
+                      << std::endl;
             std::abort();
         }
+        for (size_t i = 1; i < node_path.size(); i++) {
+            int hop_src = node_path[i - 1];
+            int hop_dst = node_path[i];
+            if (!topology->has_link(hop_src, hop_dst)) {
+                std::cerr << "[FLOWSIM FATAL] Missing link in route"
+                          << " send_src=" << src
+                          << " send_dst=" << dst
+                          << " missing=" << hop_src << "->" << hop_dst
+                          << " path=";
+                for (size_t j = 0; j < node_path.size(); j++) {
+                    if (j) std::cerr << "->";
+                    std::cerr << node_path[j];
+                }
+                std::cerr << std::endl;
+                std::abort();
+            }
+        }
     }
-    
-    // Convert to device route
-    Route route;
-    {
-        FlowSimProfiler::ScopedTimer build_timer(FlowSimProfileStage::RouteBuild);
-        for (int node_id : node_path) {
-            if (node_id >= 0 && node_id < topology->get_devices_count()) {
+
+    FlowSimMultipathCompletion* multipath_completion = nullptr;
+    if (active_path_count > 1) {
+        multipath_completion = new FlowSimMultipathCompletion{
+            active_path_count, callback, callbackArg};
+    }
+
+    const uint64_t base_path_size =
+        active_path_count > 0 ? size / active_path_count : size;
+    const uint64_t remainder =
+        active_path_count > 0 ? size % active_path_count : 0;
+    for (size_t path_index = 0; path_index < active_path_count; path_index++) {
+        Route route;
+        {
+            FlowSimProfiler::ScopedTimer build_timer(FlowSimProfileStage::RouteBuild);
+            for (int node_id : node_paths[path_index]) {
+                if (node_id < 0 || node_id >= topology->get_devices_count()) {
+                    std::cerr << "[FLOWSIM FATAL] Invalid node in route"
+                              << " node=" << node_id
+                              << " send_src=" << src
+                              << " send_dst=" << dst
+                              << std::endl;
+                    std::abort();
+                }
                 route.push_back(topology->get_device(node_id));
             }
         }
-    }
-    
-    if (route.size() >= 2) {
-        // Create chunk
-        auto chunk = std::make_unique<Chunk>(size, route, callback, callbackArg);
+
+        uint64_t path_size =
+            base_path_size + (path_index < remainder ? 1 : 0);
+        Callback path_callback = active_path_count > 1
+            ? flowsim_multipath_completion_callback
+            : callback;
+        CallbackArg path_callback_arg = active_path_count > 1
+            ? static_cast<void*>(multipath_completion)
+            : callbackArg;
+        auto chunk = std::make_unique<Chunk>(
+            path_size, route, path_callback, path_callback_arg);
         chunk->set_pxn_generated(pxn_generated);
-        
-        // Send immediately - latency handled at higher level
+        chunk->set_traffic_fraction(
+            size > 0
+                ? static_cast<double>(path_size) / static_cast<double>(size)
+                : 1.0 / static_cast<double>(active_path_count));
+
         topology->send_with_batching(std::move(chunk));
     }
 }

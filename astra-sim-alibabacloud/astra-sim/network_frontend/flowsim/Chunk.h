@@ -67,6 +67,8 @@ class Chunk {
   [[nodiscard]] double get_bottleneck_rate() const noexcept;
   void set_pxn_generated(bool pxn_generated) noexcept;
   [[nodiscard]] bool is_pxn_generated() const noexcept;
+  void set_traffic_fraction(double traffic_fraction) noexcept;
+  [[nodiscard]] double get_traffic_fraction() const noexcept;
   
 
 
@@ -87,6 +89,7 @@ class Chunk {
   std::pair<DeviceId, DeviceId> bottleneck_link_key_;
   double bottleneck_rate_;
   bool pxn_generated_;
+  double traffic_fraction_;
 };
 
 #endif // _CHUNK_

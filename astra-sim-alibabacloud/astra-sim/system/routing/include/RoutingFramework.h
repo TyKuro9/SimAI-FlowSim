@@ -77,6 +77,16 @@ public:
         int src_node,
         int dst_node,
         uint64_t flow_hash = UINT64_MAX) const;
+
+    /**
+     * Get one or more paths for a FlowSim transmission. Non-spray policies
+     * return a single path; spray returns up to FLOWSIM_SPRAY_WIDTH distinct
+     * equal-cost paths.
+     */
+    std::vector<std::vector<int>> GetFlowSimPathsByNodeIds(
+        int src_node,
+        int dst_node,
+        uint64_t flow_hash = UINT64_MAX) const;
     
     /**
      * Pre-calculate flow paths for FlowSim backend
@@ -113,6 +123,10 @@ private:
         flowsim_node_path_cache_;
     mutable std::map<std::pair<int, int>, std::vector<std::vector<int>>>
         flowsim_candidate_path_cache_;
+    mutable std::map<std::pair<int, int>, size_t>
+        flowsim_candidate_path_limits_;
+    mutable std::map<int, std::vector<int>>
+        flowsim_distance_to_destination_cache_;
     std::map<int, std::map<int, std::vector<int>>> next_hop_tables_;
     std::map<int, std::unordered_map<uint32_t, std::vector<int>>> routing_tables_;
     uint32_t ecmp_seed_;
@@ -126,6 +140,13 @@ private:
     void ComputePairRttAndBandwidth();
     int GetInterfaceIndex(int from_node, int to_node) const;
     std::vector<int> FindPath(int src, int dst) const;
+    const std::vector<std::vector<int>>& GetOrBuildFlowSimCandidatePaths(
+        int src_node,
+        int dst_node,
+        size_t max_paths) const;
+    std::vector<int> GetFlowSimEqualCostNextNodes(
+        int current_node,
+        int dst_node) const;
     
     // Get next node from interface index (used by NS3)
     int GetNextNodeFromInterface(int from_node, int interface) const;

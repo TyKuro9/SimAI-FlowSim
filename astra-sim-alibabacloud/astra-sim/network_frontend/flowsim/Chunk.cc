@@ -6,7 +6,7 @@ Chunk::Chunk(ChunkSize chunk_size, Route route, Callback callback, CallbackArg c
     : chunk_size(chunk_size), remaining_size(chunk_size), route(std::move(route)),
       callback(callback), callback_arg(callback_arg), transmission_start_time(0), rate(0), completion_event_id_(0), topology(nullptr),
       rate_fixed_epoch_(0), bottleneck_epoch_(0), bottleneck_link_key_({-1, -1}), bottleneck_rate_(0.0),
-      pxn_generated_(false) {
+      pxn_generated_(false), traffic_fraction_(1.0) {
         
         // Removed assert calls to avoid compilation issues
         // assert(chunk_size > 0);
@@ -148,4 +148,12 @@ void Chunk::set_pxn_generated(bool pxn_generated) noexcept {
 
 bool Chunk::is_pxn_generated() const noexcept {
     return pxn_generated_;
+}
+
+void Chunk::set_traffic_fraction(double traffic_fraction) noexcept {
+    traffic_fraction_ = traffic_fraction;
+}
+
+double Chunk::get_traffic_fraction() const noexcept {
+    return traffic_fraction_;
 }
